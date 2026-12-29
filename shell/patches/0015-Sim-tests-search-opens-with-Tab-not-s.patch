@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:31:02 -0800
+Subject: [PATCH] Sim tests: search opens with Tab, not s
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st/tests/power_sim.rs | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/crates/gh0st/tests/power_sim.rs b/crates/gh0st/tests/power_sim.rs
+index 9f62eea..9ce4267 100644
+--- a/crates/gh0st/tests/power_sim.rs
++++ b/crates/gh0st/tests/power_sim.rs
+@@ -83,10 +83,11 @@ fn esc_tapped_on_home_says_to_hold_it() {
+     assert!(!out.contains("gh0st shell: power"), "{out}");
+ }
+ 
+-/// Esc that leaves search is search's: held on, it opens nothing.
++/// Esc that leaves search is search's: held on, it opens nothing. Tab opens
++/// search (0013); `s` opens the status app (0012).
+ #[test]
+ fn esc_held_out_of_search_opens_nothing() {
+-    let keys = "wait 500\ns\nwait 200\ndown esc\nwait 900\nup esc\nwait 200\n\
++    let keys = "wait 500\ntab\nwait 200\ndown esc\nwait 900\nup esc\nwait 200\n\
+                 down 6\nwait 900\nup 6\nwait 300\n";
+     let out = run("search", keys);
+     assert!(!out.contains("gh0st shell: power"), "{out}");
+-- 
+2.56.1
+

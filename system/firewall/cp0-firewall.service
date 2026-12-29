@@ -1,0 +1,12 @@
+[Unit]
+Description=cp0 host firewall (mesh-only inbound; LAN new connections dropped)
+After=tailscaled.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cp0-firewall.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

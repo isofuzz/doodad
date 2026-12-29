@@ -1,0 +1,50 @@
+#!/bin/sh
+# cp0-grove-bus load|unload|status -- the Grove port's own I2C bus (i2c-20,
+# i2c-gpio on G14/G15) as a runtime overlay, through configfs (the dtoverlay
+# tool isn't on this image). Root. While it's loaded cp0caps routes Grove I2C
+# there and never puts a Grove Unit on i2c-1.
+#   load     apply cp0-grove-i2c.dtbo, print the bus number
+#   unload   remove it, give G14/G15 back to ttyS0 (ALT5)
+#   status   "loaded i2c-20" / "not loaded"
+# The permanent version is dtoverlay=cp0-grove-i2c in config.txt (a boot change:
+# opt-in; README.md).
+set -eu
+DTBO=${CP0_GROVE_DTBO:-/usr/local/lib/cp0/cp0-grove-i2c.dtbo}
+CFS=/sys/kernel/config/device-tree/overlays/cp0-grove-i2c
+
+bus() {
+  for d in /sys/bus/i2c/devices/i2c-*; do
+    case "$(readlink -f "$d/of_node" 2>/dev/null)" in
+      */cp0_grove_i2c*) echo "${d##*/}"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+case "${1:-status}" in
+  load)
+    if b=$(bus); then echo "loaded $b"; exit 0; fi
+    [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+    [ -f "$DTBO" ] || { echo "missing $DTBO (install.sh)" >&2; exit 1; }
+    mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+    # the mux must be low before the pins become a bus
+    echo 0 > /sys/class/leds/grove_fun/brightness 2>/dev/null || pinctrl set 4 op dl
+    mkdir -p "$CFS"
+    cat "$DTBO" > "$CFS/dtbo"
+    st=$(cat "$CFS/status" 2>/dev/null || echo "?")
+    [ "$st" = applied ] || { rmdir "$CFS" 2>/dev/null; echo "overlay not applied ($st)" >&2; exit 1; }
+    for _ in 1 2 3 4 5 6 7 8 9 10; do b=$(bus) && break; sleep 0.1; done
+    b=$(bus) || { echo "overlay applied but no i2c bus appeared (dmesg)" >&2; exit 1; }
+    echo "loaded $b"
+    ;;
+  unload)
+    [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+    [ -d "$CFS" ] && rmdir "$CFS"
+    pinctrl set 14,15 a5 pn
+    echo "not loaded"
+    ;;
+  status)
+    if b=$(bus); then echo "loaded $b"; else echo "not loaded"; fi
+    ;;
+  *) echo "usage: cp0-grove-bus load|unload|status" >&2; exit 2 ;;
+esac

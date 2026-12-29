@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:04:35 -0800
+Subject: [PATCH] test(shell): a player that may run behind plays on through
+ the dark and the lock
+
+Sim test for the idle path: no keys after the open, so the shell's own
+dark timer parks the app (dark_over_app -> park_front). A linked app with
+X-Gh0st-Background=true keeps ticking through dark and lock; without it
+the app stops at the dark (control case).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st/tests/behind_sim.rs | 138 +++++++++++++++++++++++++++++++
+ 1 file changed, 138 insertions(+)
+ create mode 100644 crates/gh0st/tests/behind_sim.rs
+
+diff --git a/crates/gh0st/tests/behind_sim.rs b/crates/gh0st/tests/behind_sim.rs
+new file mode 100644
+index 0000000..a7a7f3a
+--- /dev/null
++++ b/crates/gh0st/tests/behind_sim.rs
+@@ -0,0 +1,138 @@
++//! A player that may run behind keeps running through the dark and the
++//! lock: the real shell under `--sim`, no keys after the open, so its own
++//! dark timer parks the app in front (`dark_over_app`, `park_front`), as
++//! Fn+Tab would. The app ticks into a log while it runs; a stopped or frozen
++//! app stops ticking.
++
++use std::os::unix::fs::PermissionsExt;
++use std::path::PathBuf;
++use std::process::{Command, Stdio};
++
++/// A linked app that answers `pause`, logs what it hears, and writes a tick
++/// with the time every 100 ms, as a player polling its audio would.
++const APP: &str = r#"#!/usr/bin/env python3
++import os, select, socket, sys, time
++d = os.environ["SIM_DIR"]
++s = socket.socket(fileno=int(os.environ["GH0ST_SHELL_FD"]))
++def log(*a):
++    with open(d + "/log", "a") as f:
++        f.write(" ".join(a) + "\n")
++s.send(b"hello\t5")
++t0 = time.monotonic()
++while True:
++    r, _, _ = select.select([s], [], [], 0.1)
++    if r:
++        m = s.recv(8192)
++        if not m:
++            sys.exit(0)
++        f = m.decode().split("\t")
++        log("got", *f)
++        if f[0] == "pause":
++            s.send(b"paused")
++    log("tick %d" % int((time.monotonic() - t0) * 1000))
++"#;
++
++struct Sim {
++    dir: PathBuf,
++}
++
++impl Sim {
++    fn new(name: &str, background: bool) -> Sim {
++        let dir = std::env::temp_dir().join(format!("gh0st-behind-{name}-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        let config = dir.join("home/.config/cardputerzero");
++        std::fs::create_dir_all(&config).unwrap();
++        // Dark after 1 s, locked 1 s later.
++        std::fs::write(
++            config.join("config.json"),
++            "{\"dark_time\": 1, \"gh0st\": {\"lock\": {\"password\": false, \"after\": 1}}}",
++        )
++        .unwrap();
++        for d in ["frames", "ours", "stock", "icons"] {
++            std::fs::create_dir_all(dir.join(d)).unwrap();
++        }
++        let exe = dir.join("player");
++        std::fs::write(&exe, APP).unwrap();
++        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let extra = if background { "X-Gh0st-Background=true\n" } else { "" };
++        std::fs::write(
++            dir.join("ours/player.desktop"),
++            format!(
++                "[Desktop Entry]\nType=Application\nName=Player\nExec={}\n{extra}",
++                exe.display()
++            ),
++        )
++        .unwrap();
++        Sim { dir }
++    }
++
++    /// Opens the app, then no keys for `idle_ms`. Returns (app log, shell log).
++    fn run(&self, idle_ms: u64) -> (String, String) {
++        let mut child = Command::new(env!("CARGO_BIN_EXE_gh0st"))
++            .args(["shell", "--sim"])
++            .arg(self.dir.join("frames"))
++            .env("HOME", self.dir.join("home"))
++            .env("XDG_CONFIG_HOME", self.dir.join("home/.config"))
++            .env("GH0ST_APPS_OURS", self.dir.join("ours"))
++            .env("GH0ST_APPS_STOCK", self.dir.join("stock"))
++            .env("GH0ST_ICON_ROOT", self.dir.join("icons"))
++            .env("GH0ST_LOG", "debug")
++            .env("SIM_DIR", &self.dir)
++            .stdin(Stdio::piped())
++            .stdout(Stdio::null())
++            .stderr(Stdio::piped())
++            .spawn()
++            .unwrap();
++        {
++            use std::io::Write;
++            let mut stdin = child.stdin.take().unwrap();
++            write!(stdin, "wait 600\nenter\nwait {idle_ms}\n").unwrap();
++        }
++        let out = child.wait_with_output().unwrap();
++        let log = std::fs::read_to_string(self.dir.join("log")).unwrap_or_default();
++        (log, String::from_utf8_lossy(&out.stderr).into_owned())
++    }
++}
++
++impl Drop for Sim {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.dir);
++    }
++}
++
++/// The app's ticks after it heard `pause`.
++fn ticks_after_pause(log: &str) -> Vec<u64> {
++    let at = log.find("got pause").unwrap_or_else(|| panic!("never paused:\n{log}"));
++    log[at..]
++        .lines()
++        .filter_map(|l| l.strip_prefix("tick ")?.parse().ok())
++        .collect()
++}
++
++#[test]
++fn a_player_that_may_run_behind_plays_on_through_the_dark_and_the_lock() {
++    let s = Sim::new("on", true);
++    let (log, shell) = s.run(4500);
++    assert!(shell.contains("gh0st shell: dark"), "never dark:\n{shell}");
++    let t = ticks_after_pause(&log);
++    // Paused near 1.6 s in (0.6 s wait + the 1 s dark); the run idles 4.5 s
++    // after the open, so a running app ticks for some 3.5 s more.
++    let span = t.last().copied().unwrap_or(0) - t.first().copied().unwrap_or(0);
++    assert!(span > 2500, "stopped behind, ticked {span} ms after pause:\n{log}");
++    assert!(!log.contains("got resume"), "woken:\n{log}");
++    assert!(shell.contains("apps locked in the dark"), "never locked:\n{shell}");
++}
++
++#[test]
++fn an_app_that_may_not_run_behind_stops_in_the_dark() {
++    let s = Sim::new("off", false);
++    let (log, shell) = s.run(4500);
++    assert!(shell.contains("gh0st shell: dark"), "never dark:\n{shell}");
++    // Stopped at the dark, about 1 s after it opened: no ticks after that.
++    let last: u64 = log
++        .lines()
++        .filter_map(|l| l.strip_prefix("tick ")?.parse().ok())
++        .max()
++        .unwrap_or(0);
++    assert!(last < 2000, "ran on behind until {last} ms:\n{log}");
++}
+-- 
+2.56.1
+

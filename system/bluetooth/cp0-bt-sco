@@ -1,0 +1,63 @@
+#!/bin/sh
+# cp0-bt-sco: where the on-board Bluetooth chip (CYW4343A2 on the CM0, UART) sends
+# SCO audio, the mic + earpiece channel of a headset call (HFP/HSP).
+#
+#   cp0-bt-sco on       route SCO over HCI, so PipeWire gets it (headset mic works)
+#   cp0-bt-sco off      back to the chip's PCM pins, the chip's power-on default
+#   cp0-bt-sco status   print "hci" or "pcm"
+#   cp0-bt-sco boot     "on", once BlueZ has powered the adapter (cp0-bt-sco@.service)
+#
+# It never turns the radio on. With the adapter off (the user has Bluetooth off)
+# every mode leaves it off and says "deferred"; 91-cp0-bt-sco-rfkill.rules runs
+# boot mode again when Bluetooth is unblocked and bluetoothd powers it on.
+#
+# This is the one line Raspberry Pi OS runs in /usr/bin/bthelper (pi-bluetooth), which
+# Debian's image doesn't ship. It's the Broadcom vendor command Write_SCO_PCM_Int_Param
+# (OGF 0x3f, OCF 0x1c): routing, PCM rate, frame type, sync mode, clock mode. Only the
+# first byte changes (0x01 = HCI, 0x00 = PCM); the rest are the chip's own defaults,
+# read back with Read_SCO_PCM_Int_Param (OCF 0x1d) on this unit: 00 02 00 01 01.
+# It touches SCO only: ACL, BLE scanning, advertising and GATT are untouched.
+# The chip keeps it across BlueZ power off/on and rfkill; it is lost only when the
+# chip is re-initialised (boot, driver reload), and the udev rule runs it again then.
+set -eu
+DEV=${CP0_BT_DEV:-hci0}
+
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+hciconfig "$DEV" 2>/dev/null | grep -q "Bus: UART" || { echo "$DEV: not the on-board UART chip, nothing to do"; exit 0; }
+
+read_route() {
+  # the event's bytes: 01 1D FC <status> <routing> ...
+  hcitool -i "$DEV" cmd 0x3f 0x1d 2>/dev/null | awk '/^  01 1D FC/ {print $4, $5; exit}'
+}
+
+# $1 = 0x01 (hci), 0x00 (pcm) or "" (only read). Prints the routing read back,
+# or "off" for an adapter that is down: a down adapter takes no commands, and
+# bringing it up (as bthelper does) would switch the radio on behind the user.
+run() {
+  is_up || { echo off; return 0; }
+  [ -z "$1" ] || hcitool -i "$DEV" cmd 0x3f 0x1c "$1" 0x02 0x00 0x01 0x01 >/dev/null
+  read_route
+}
+
+is_up() { hciconfig "$DEV" | grep -q "UP RUNNING"; }
+
+case "${1:-on}" in
+  boot)
+    # bluetoothd powers the adapter on by itself (at boot, or after an unblock).
+    # Wait for that (up to 15 s); if it stays off, the user has Bluetooth off.
+    i=0
+    while [ $i -lt 30 ] && ! is_up; do sleep 0.5; i=$((i + 1)); done
+    r=$(run 0x01) ;;
+  on)  r=$(run 0x01) ;;
+  off) r=$(run 0x00) ;;
+  status) r=$(run "") ;;
+  *) echo "usage: $0 on|off|status" >&2; exit 2 ;;
+esac
+
+case "$r" in
+  off) [ "${1:-on}" = status ] && echo "unknown (Bluetooth is off)" \
+         || echo "deferred (Bluetooth is off; set when it turns on)"; exit 0 ;;
+  "00 01") echo hci ;;
+  "00 00") echo pcm ;;
+  *) echo "unknown (the chip didn't answer the read)"; exit 1 ;;
+esac

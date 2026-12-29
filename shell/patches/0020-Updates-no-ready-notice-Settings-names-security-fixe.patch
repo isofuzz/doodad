@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:04:09 -0800
+Subject: [PATCH] Updates: no ready notice; Settings names security fixes first
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The daily check still runs and Settings > System > Updates shows what
+waits, as '14 ready · 2 security'. Only a restart owed posts a notice.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-settings/src/model/pages.rs | 19 ++++++++++++++-----
+ crates/gh0st/src/update/mod.rs           | 15 ++++++++-------
+ crates/gh0st/tests/unused_sim.rs         |  4 ++--
+ 3 files changed, 24 insertions(+), 14 deletions(-)
+
+diff --git a/crates/gh0st-settings/src/model/pages.rs b/crates/gh0st-settings/src/model/pages.rs
+index d669168..9d14097 100644
+--- a/crates/gh0st-settings/src/model/pages.rs
++++ b/crates/gh0st-settings/src/model/pages.rs
+@@ -1435,7 +1435,10 @@ pub fn privacy(s: &State) -> Vec<Item> {
+ pub fn updates_value(u: &gh0st_core::update::State) -> String {
+     use gh0st_core::update::Outcome;
+     match u.outcome {
+-        _ if !u.packages.is_empty() => format!("{} ready", u.packages.len()),
++        _ if !u.packages.is_empty() => match u.count(gh0st_core::update::Group::Security) {
++            0 => format!("{} ready", u.packages.len()),
++            s => format!("{s} security"),
++        },
+         Outcome::None if u.checked == 0 => String::new(),
+         Outcome::Ok | Outcome::None => "Up to date".into(),
+         _ => "Not checked".into(),
+@@ -1448,10 +1451,10 @@ fn updates(s: &State) -> Vec<Item> {
+     let (label, value) = match u.outcome {
+         _ if !u.packages.is_empty() => {
+             let n = u.packages.len();
+-            let label = if n == 1 {
+-                "1 update ready".to_string()
+-            } else {
+-                format!("{n} updates ready")
++            let label = match (n, u.count(update::Group::Security)) {
++                (1, 0) => "1 update ready".to_string(),
++                (n, 0) => format!("{n} updates ready"),
++                (n, s) => format!("{n} ready · {s} security"),
+             };
+             (label, update::size_text(u.download()))
+         }
+@@ -2624,6 +2627,12 @@ mod tests {
+         let p = build(&PageId::Updates, &s);
+         assert_eq!(p.item(0).unwrap().label, "3 updates ready");
+         assert_eq!(p.item(0).unwrap().act, Act::Run(Command::OpenUpdates));
++        // Security fixes are named first, in the row and on System.
++        s.updates.packages[0].group = gh0st_core::update::Group::Security;
++        assert_eq!(updates_value(&s.updates), "1 security");
++        let sp = build(&PageId::Updates, &s);
++        assert_eq!(sp.item(0).unwrap().label, "3 ready · 1 security");
++        s.updates.packages[0].group = gh0st_core::update::Group::System;
+         assert_eq!(p.item(1).unwrap().act, Act::Set(Setting::UpdateDaily));
+         assert_eq!(p.item(2).unwrap().value, Value::Choice("Stable".into()));
+         assert_eq!(
+diff --git a/crates/gh0st/src/update/mod.rs b/crates/gh0st/src/update/mod.rs
+index 26f6b05..8a5a51e 100644
+--- a/crates/gh0st/src/update/mod.rs
++++ b/crates/gh0st/src/update/mod.rs
+@@ -1225,8 +1225,9 @@ fn clear_done_restart(st: &mut State) {
+ fn post_notices(dir: &Path, st: &State) {
+     let n = st.packages.len();
+     // Still true after a failed run: the list is what the last good check
+-    // found.
+-    let ready = (n > 0).then(|| {
++    // found. isofluff: no "updates ready" notice; Settings > System >
++    // Updates says what waits, security first. A restart owed still posts.
++    let ready = (n > 0 && POST_READY).then(|| {
+         let mut ready = Notice {
+             tag: TAG.into(),
+             title: if n == 1 {
+@@ -1284,6 +1285,10 @@ fn post_notices(dir: &Path, st: &State) {
+     }
+ }
+ 
++/// Whether a check posts "12 updates ready". Off in our build: the user
++/// looks in Settings instead of getting a toast.
++const POST_READY: bool = false;
++
+ /// "Gh0st 0.5, 3 security fixes · 34 MB"
+ fn summary(st: &State) -> String {
+     let mut parts = Vec::new();
+@@ -1546,10 +1551,7 @@ mod tests {
+             ..State::default()
+         };
+         post_notices(&dir, &st);
+-        let ready = read(TAG).unwrap();
+-        assert_eq!(ready.title, "1 update ready");
+-        assert_eq!(ready.until, Until::Poster);
+-        assert_eq!(ready.open, APP);
++        assert!(read(TAG).is_none(), "no updates-ready notice (POST_READY)");
+         assert!(read(RESTART_TAG).is_none());
+ 
+         // An install of gh0st that left one held back.
+@@ -1561,7 +1563,6 @@ mod tests {
+         assert_eq!(restart.until, Until::Shell);
+         assert!(restart.over(0, st.installed + 1), "Gh0st started after it");
+         assert!(!restart.over(0, st.installed - 1));
+-        assert_eq!(read(TAG).unwrap().time, ready.time, "the same news");
+ 
+         st.restart = Restart::Device;
+         post_notices(&dir, &st);
+diff --git a/crates/gh0st/tests/unused_sim.rs b/crates/gh0st/tests/unused_sim.rs
+index 46da3e9..09ce1b0 100644
+--- a/crates/gh0st/tests/unused_sim.rs
++++ b/crates/gh0st/tests/unused_sim.rs
+@@ -245,8 +245,8 @@ fn remove_unused_takes_what_the_check_showed_and_lists_what_is_left() {
+     assert_eq!(names(&st), ["libc"], "the next run shows it");
+     assert_eq!(st.packages.len(), 1, "tzdata still waits");
+     assert!(
+-        sim.dir.join("notify/gh0st-update.updates").exists(),
+-        "the notice follows the list it made"
++        !sim.dir.join("notify/gh0st-update.updates").exists(),
++        "no updates-ready notice in our build: Settings shows the list"
+     );
+     assert_eq!(st.unused[0].size, 2048 * 1024);
+     assert_eq!(st.unused[0].summary, "the libc library");
+-- 
+2.56.1
+

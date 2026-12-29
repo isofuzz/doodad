@@ -1,0 +1,9 @@
+# cp0 (doodad system/bluetooth): the root half of the headphones switch.
+# See /usr/local/sbin/cp0-bt-headphones. Undo: system/bluetooth/install.sh --revert
+[Unit]
+Description=cp0: Bluetooth headphones switch (accept list)
+After=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cp0-bt-headphones

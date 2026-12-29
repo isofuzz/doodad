@@ -1,0 +1,14 @@
+# cp0 (doodad system/bluetooth): bluetoothd puts every bonded device back
+# on the kernel's accept list when it starts; take paired headphones off it again
+# while the headphones switch is off. Undo: system/bluetooth/install.sh --revert
+[Unit]
+Description=cp0: Bluetooth headphones switch after bluetoothd starts
+After=bluetooth.service
+PartOf=bluetooth.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/cp0-bt-headphones boot
+
+[Install]
+WantedBy=bluetooth.service

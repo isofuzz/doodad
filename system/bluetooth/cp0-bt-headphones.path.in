@@ -1,0 +1,11 @@
+# cp0 (doodad system/bluetooth): Settings > bluetooth > headphones rewrote
+# the user's WirePlumber drop-in. install.sh fills in the path.
+[Unit]
+Description=cp0: watch the Bluetooth headphones switch
+
+[Path]
+PathChanged=@USER_WP@
+Unit=cp0-bt-headphones.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+# shell/build.sh: the patched upstream tree and the build output
+shell/work/
+shell/out/
+work/
+out/
+*.deb
+*.img
+*.img.xz
+target/
+
+# editors, OS, agents
+.claude/
+.DS_Store
+*.swp
+*~
+__pycache__/
+*.pyc
+
+# never commit local settings or secrets
+.env
+*.env

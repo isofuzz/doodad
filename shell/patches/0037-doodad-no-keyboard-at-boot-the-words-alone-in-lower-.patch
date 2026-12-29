@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:40:00 -0800
+Subject: [PATCH] doodad: no keyboard at boot, the words alone in lower case
+ (from upstream 375aff1)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-shell/src/no_keyboard.rs | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/crates/gh0st-shell/src/no_keyboard.rs b/crates/gh0st-shell/src/no_keyboard.rs
+index e65fd90..a41f477 100644
+--- a/crates/gh0st-shell/src/no_keyboard.rs
++++ b/crates/gh0st-shell/src/no_keyboard.rs
+@@ -27,10 +27,11 @@ pub fn draw(c: &mut Canvas, t: &Theme) {
+     let screen = c.bounds();
+     c.clear(screen, t.c.bg);
+     let m = widgets::Message {
+-        icon: "keyboard",
++        // doodad: words alone, lower case, as on the boot screen.
++        icon: "",
+         tone: Some(Tone::Critical),
+-        text: "Keyboard not found",
+-        note: "Unplug anything on the Grove port.\nThen turn the side switch off and on.",
++        text: "no keyboard",
++        note: "unplug anything on the grove port,\nthen flip the power switch off and on",
+         keys: &[],
+     };
+     widgets::message(c, t, screen, &m);
+-- 
+2.56.1
+

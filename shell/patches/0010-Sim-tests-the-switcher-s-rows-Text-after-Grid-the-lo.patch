@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:04:28 -0800
+Subject: [PATCH] Sim tests: the switcher's rows, Text after Grid, the longer
+ menu
+
+The switcher is a list now, so a click on an app is a click on its row.
+Grid's next layout is Text. The menu has eleven rows: the wheel goes
+past its end with more notches, and Power is the eleventh.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st/tests/bar_sim.rs   | 21 +++++++++++----------
+ crates/gh0st/tests/power_sim.rs |  6 +++---
+ 2 files changed, 14 insertions(+), 13 deletions(-)
+
+diff --git a/crates/gh0st/tests/bar_sim.rs b/crates/gh0st/tests/bar_sim.rs
+index dd3ceb2..fb5d61d 100644
+--- a/crates/gh0st/tests/bar_sim.rs
++++ b/crates/gh0st/tests/bar_sim.rs
+@@ -326,7 +326,7 @@ fn the_wheel_runs_down_home_s_menu_in_the_row_and_stops_at_its_end() {
+     // Down past the end stays on Power, the last row, so one up is Lock:
+     // Enter locks. A wheel taken as Right would have stepped the Layout row.
+     let keys = format!(
+-        "wait 600\nrclick {x} 85\nwait 200\nwheel {x} 85 9\nwait 200\nwheel {x} 85 -1\nwait 200\nenter\nwait 300\n",
++        "wait 600\nrclick {x} 85\nwait 200\nwheel {x} 85 14\nwait 200\nwheel {x} 85 -1\nwait 200\nenter\nwait 300\n",
+         x = w / 2
+     );
+     let (_, shell) = s.run(&keys);
+@@ -477,16 +477,16 @@ fn while_sway_has_the_mouse_the_shell_reads_none() {
+     assert!(shell[last..].starts_with("cursor hidden"), "{shell}");
+ }
+ 
+-/// The middle of the switcher's card `i`, 0 for Home.
++/// The middle of the switcher's row `i`, 0 for Home.
+ fn card(i: i32) -> (i32, i32) {
++    // The switcher is a list: row 0 is Home, row i the ith open app.
+     let t = theme();
+-    let area = gh0st_ui::widgets::grid(&t);
+-    let gap = 2 * t.m.gap;
+-    let per = t.m.cards;
+-    let w = (area.w - (per - 1) * gap) / per;
+-    let x = area.x + (area.w - (per * w + (per - 1) * gap)) / 2;
+-    let h = area.h - 20;
+-    (x + i * (w + gap) + w / 2, area.y + 1 + h / 2)
++    let body = gh0st_ui::widgets::body(&t);
++    let top = body.y + t.m.grid_v;
++    (
++        body.x + t.m.margin + 40,
++        top + i * t.m.menu_row_h + t.m.menu_row_h / 2,
++    )
+ }
+ 
+ /// The middle of the chip over key `k`, 4 to 8.
+@@ -644,8 +644,9 @@ fn the_right_button_opens_home_s_menu_as_8_does_and_a_row_click_runs_it() {
+     let keys = format!("wait 600\nrclick {x} {y}\nwait 200\nclick 40 {ly}\nwait 300\n");
+     let (_, shell) = s.run(&keys);
+     assert!(shell.contains(&format!("home menu at {x} {y}")), "{shell}");
++    // Grid steps on to Text, the next layout.
+     assert!(
+-        config(&s).contains("\"list\""),
++        config(&s).contains("\"text\""),
+         "Layout stepped: {}",
+         config(&s)
+     );
+diff --git a/crates/gh0st/tests/power_sim.rs b/crates/gh0st/tests/power_sim.rs
+index e3931b0..9f62eea 100644
+--- a/crates/gh0st/tests/power_sim.rs
++++ b/crates/gh0st/tests/power_sim.rs
+@@ -95,9 +95,9 @@ fn esc_held_out_of_search_opens_nothing() {
+ /// Power in home's menu opens the same dialog, and Esc closes it.
+ #[test]
+ fn the_menu_opens_the_dialog_and_esc_closes_it() {
+-    // 8 opens the menu; Power is its last row, the tenth (Move and Rename
+-    // sit under Pin).
+-    let rows = "down down\nup down\n".repeat(9);
++    // 8 opens the menu; Power is its last row, the eleventh (Move and
++    // Rename sit under Pin, Keys under Find).
++    let rows = "down down\nup down\n".repeat(10);
+     let keys = format!(
+         "wait 500\n8\nwait 100\n{rows}enter\nwait 200\nesc\nwait 200\ndown 6\nwait 900\nup 6\nwait 300\n"
+     );
+-- 
+2.56.1
+

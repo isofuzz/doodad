@@ -1,0 +1,20 @@
+[Unit]
+Description=cp0-grove-guard: drop the Grove mux off i2c-1 the moment the kernel logs a board-chip I2C error
+Documentation=file:///usr/local/share/doc/cp0/grove-README.md
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=basic.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/cp0-grove-guard
+# Boot rescue (rebind the board chips if a Grove Unit held the bus while they
+# probed) is opt-in: it acts during boot.
+#Environment=CP0_GROVE_GUARD_BOOT_RESCUE=1
+Restart=always
+RestartSec=2
+Nice=-5
+MemoryMax=24M
+
+[Install]
+WantedBy=sysinit.target

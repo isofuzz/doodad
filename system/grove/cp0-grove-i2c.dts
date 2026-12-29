@@ -1,0 +1,56 @@
+// cp0-grove-i2c: the Grove port's own I2C bus, so a Grove Unit never sits on
+// i2c-1 (the keyboard / power expander / gauge bus).
+//
+// With the Grove mux (GPIO4) LOW, the board's analog switch puts the Grove
+// signal pins on G15 (Grove pin P0, the SCL wire) and G14 (P1, the SDA wire).
+// This overlay bit-bangs I2C on those two pins (i2c-gpio, open drain, ~100 kHz)
+// as bus i2c-20. The board's own 100k pull-down keeps the mux LOW, and cp0caps
+// never raises it while this bus exists.
+//
+// Costs: G14/G15 are also ttyS0 (the mini UART) and EXT-header cap pins (LoRa
+// cap GPS, CC1101 RF_SW0/GDO0). cp0caps arbitrates: an app that needs the UART
+// takes grove_claim(owner, "uart"), which re-muxes the pins to ALT5; with a cap
+// powered that uses them, Grove I2C falls back to i2c-1 (the guarded route).
+//
+// Build (dtc isn't on the device): dtc -@ -I dts -O dtb -o cp0-grove-i2c.dtbo cp0-grove-i2c.dts
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	fragment@0 {
+		target = <&gpio>;
+		__overlay__ {
+			cp0_grove_i2c_pins: cp0_grove_i2c_pins {
+				brcm,pins = <14 15>;
+				brcm,function = <0>;		/* input until i2c-gpio drives low */
+				brcm,pull = <2>;		/* weak pull-up; Units bring 4.7k */
+			};
+		};
+	};
+
+	fragment@1 {
+		target-path = "/";
+		__overlay__ {
+			cp0_grove_i2c: cp0_grove_i2c@0 {
+				compatible = "i2c-gpio";
+				sda-gpios = <&gpio 14 6>;	/* GPIO_OPEN_DRAIN */
+				scl-gpios = <&gpio 15 6>;
+				i2c-gpio,delay-us = <2>;
+				i2c-gpio,timeout-ms = <100>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&cp0_grove_i2c_pins>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+		};
+	};
+
+	fragment@2 {
+		target-path = "/aliases";
+		__overlay__ {
+			i2c20 = "/cp0_grove_i2c@0";
+		};
+	};
+};

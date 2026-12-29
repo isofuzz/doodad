@@ -1,0 +1,327 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:19:48 -0800
+Subject: [PATCH] doodad: the name on screen, no mark on boot and bye
+
+Boot splash, the firmware's first frame and the bye screens show
+'doodad' in plain mono, no logo. User-facing 'Gh0st OS' strings say
+doodad. Packages, paths and the binary keep their gh0st names.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-core/src/update.rs               |   2 +-
+ crates/gh0st-settings/src/app.rs              |   2 +-
+ crates/gh0st-settings/src/model/pages.rs      |   2 +-
+ crates/gh0st-settings/src/setup/tour.rs       |   2 +-
+ crates/gh0st-shell/src/drives.rs              |   2 +-
+ crates/gh0st-shell/src/run.rs                 |   2 +-
+ crates/gh0st-shell/src/splash.rs              |  38 +++++++-----------
+ crates/gh0st-store/src/words.rs               |   2 +-
+ crates/gh0st-update/src/packages.rs           |   2 +-
+ crates/gh0st-update/src/words.rs              |   2 +-
+ crates/gh0st/src/store.rs                     |   2 +-
+ crates/gh0st/tests/open_sim.rs                |   2 +-
+ .../root/usr/lib/gh0st/boot/gh0st-splash.bin  | Bin 110635 -> 110635 bytes
+ packaging/applications/update.desktop         |   2 +-
+ 14 files changed, 27 insertions(+), 35 deletions(-)
+
+diff --git a/crates/gh0st-core/src/update.rs b/crates/gh0st-core/src/update.rs
+index 4eacd3b..6b98d0b 100644
+--- a/crates/gh0st-core/src/update.rs
++++ b/crates/gh0st-core/src/update.rs
+@@ -615,7 +615,7 @@ mod tests {
+                     size: 744_972,
+                     group: Group::Gh0st,
+                     restart: Restart::Shell,
+-                    summary: "Gh0st OS, the CardputerZero shell".into(),
++                    summary: "doodad, the CardputerZero shell".into(),
+                 },
+                 Package {
+                     name: "gh0st-kernel".into(),
+diff --git a/crates/gh0st-settings/src/app.rs b/crates/gh0st-settings/src/app.rs
+index 0fe1ec9..0422450 100644
+--- a/crates/gh0st-settings/src/app.rs
++++ b/crates/gh0st-settings/src/app.rs
+@@ -3265,7 +3265,7 @@ fn wipe(s: &mut String) {
+ fn about() -> Vec<(String, String)> {
+     let mut out = vec![(
+         "Version".to_string(),
+-        format!("Gh0st OS {}", system::version()),
++        format!("doodad {}", system::version()),
+     )];
+     if let Some(b) = system::build() {
+         out.push(("Build".into(), b.into()));
+diff --git a/crates/gh0st-settings/src/model/pages.rs b/crates/gh0st-settings/src/model/pages.rs
+index 9d14097..f4a3a86 100644
+--- a/crates/gh0st-settings/src/model/pages.rs
++++ b/crates/gh0st-settings/src/model/pages.rs
+@@ -1760,7 +1760,7 @@ fn swappiness_note(n: u32) -> &'static str {
+     match n {
+         10 => "Drops file cache first",
+         60 => "Kernel default",
+-        100 => "Gh0st OS default",
++        100 => "doodad default",
+         150 => "Swaps apps sooner",
+         200 => "Swaps apps first",
+         _ => "",
+diff --git a/crates/gh0st-settings/src/setup/tour.rs b/crates/gh0st-settings/src/setup/tour.rs
+index bca7e84..34fbb4e 100644
+--- a/crates/gh0st-settings/src/setup/tour.rs
++++ b/crates/gh0st-settings/src/setup/tour.rs
+@@ -124,7 +124,7 @@ impl Page for Welcome {
+         ui.notice(
+             widgets::LOGO,
+             Some(Tone::Info),
+-            "Welcome to Gh0st OS",
++            "Welcome to doodad",
+             "We know nothing about you.\nLet's keep it that way.",
+             &[("Enter", "take the training")],
+         );
+diff --git a/crates/gh0st-shell/src/drives.rs b/crates/gh0st-shell/src/drives.rs
+index 5af2010..3f9c310 100644
+--- a/crates/gh0st-shell/src/drives.rs
++++ b/crates/gh0st-shell/src/drives.rs
+@@ -174,7 +174,7 @@ impl Drives {
+                 app: APP.into(),
+                 tag: tag(name),
+                 title: "Can't read this drive".into(),
+-                body: format!("Its format, {t}, isn't one Gh0st OS reads."),
++                body: format!("Its format, {t}, isn't one doodad reads."),
+                 tone: Tone::Warning,
+                 time: notify::now_secs(),
+                 ..Notice::default()
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index ba83b5c..a4e23d0 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -6219,7 +6219,7 @@ impl Shell {
+                 link::SDK
+             );
+             self.sound(Sound::Error);
+-            self.toast(format!("{} needs a newer Gh0st OS", app.entry.name));
++            self.toast(format!("{} needs a newer doodad", app.entry.name));
+             return;
+         };
+         self.power = None;
+diff --git a/crates/gh0st-shell/src/splash.rs b/crates/gh0st-shell/src/splash.rs
+index c46982d..dccbf00 100644
+--- a/crates/gh0st-shell/src/splash.rs
++++ b/crates/gh0st-shell/src/splash.rs
+@@ -1,18 +1,16 @@
+-//! The mark alone on black, with one quiet line under it: the boot splash
++//! The name alone on black, with one quiet line under it: the boot splash
+ //! (`gh0st boot`, and the firmware's copy of its first frame) and the bye
+-//! screens share it, so the device starts and stops in one place.
++//! screens share it, so the device starts and stops in one place. No mark:
++//! the device is doodad, said in plain text.
+ 
+ use gh0st_ui::Canvas;
+ use gh0st_ui::font::Font;
+ use gh0st_ui::geom::Rect;
+-use gh0st_ui::icon::{self, IconSize};
+ use gh0st_ui::theme::{self, Theme};
+-use gh0st_ui::widgets::{self, LOGO};
++use gh0st_ui::widgets;
+ 
+-/// Under the mark: its name, then the line.
+-const NAME: &str = "gh0st os";
+-/// The mark's ink to the first line of text.
+-const MARK_GAP: i32 = 14;
++/// The OS's name, then the line under it.
++pub const NAME: &str = "doodad";
+ /// One text line to the next, baseline to baseline.
+ const LINE_GAP: i32 = 16;
+ /// The name to the progress line.
+@@ -32,17 +30,11 @@ pub fn theme() -> Theme {
+     Theme::new(p)
+ }
+ 
+-/// Draws the mark centred with `below` px under it, on a cleared screen.
+-/// Returns the y of the first row under the gap.
+-fn mark(c: &mut Canvas, t: &Theme, below: i32) -> i32 {
+-    let s = IconSize::Splash as i32;
+-    let (top, bottom) = icon::icon(LOGO, IconSize::Splash).map_or((0, s - 1), |m| m.ink_rows());
+-    let ink = bottom - top + 1;
+-    let y = (c.height() - (ink + MARK_GAP + below)) / 2 - top;
++/// Clears the screen for a block `h` px tall, centred. Returns its top.
++fn clear(c: &mut Canvas, t: &Theme, h: i32) -> i32 {
+     let all = c.bounds();
+     c.fill(all, t.c.bg);
+-    icon::draw(c, LOGO, IconSize::Splash, (c.width() - s) / 2, y, t.c.fg);
+-    y + bottom + 1 + MARK_GAP
++    (c.height() - h) / 2
+ }
+ 
+ /// One centred line of mono text with its top at `y`. Returns the next
+@@ -59,8 +51,8 @@ fn line(c: &mut Canvas, t: &Theme, f: Font, y: i32, s: &str, ink: gh0st_ui::Colo
+ /// between frames.
+ pub fn draw(c: &mut Canvas, t: &Theme, phase: Option<u8>) -> Rect {
+     let f = t.f.mono;
+-    let y = mark(c, t, f.cap() + BAR_GAP + 1);
+-    line(c, t, f, y, NAME, t.c.muted);
++    let y = clear(c, t, f.cap() + BAR_GAP + 1);
++    line(c, t, f, y, NAME, t.c.fg);
+     let bar = Rect::new((t.m.width - BAR_W) / 2, y + f.cap() + BAR_GAP, BAR_W, 1);
+     progress(c, t, bar, phase);
+     bar
+@@ -75,16 +67,16 @@ pub fn progress(c: &mut Canvas, t: &Theme, bar: Rect, phase: Option<u8>) {
+     }
+ }
+ 
+-/// The last frame while the system goes down: the mark, what happens, and
+-/// a dim note under it when there is one. In the boot's colours on `t`'s
++/// The last frame while the system goes down: what happens, and a dim
++/// note under it when there is one. In the boot's colours on `t`'s
+ /// screen, so the device stops as it starts.
+ pub fn bye(c: &mut Canvas, t: &Theme, what: &str, note: &str) {
+     let mut b = theme();
+     b.m = t.m;
+     let t = &b;
+     let f = t.f.mono;
+-    let below = f.cap() + if note.is_empty() { 0 } else { LINE_GAP };
+-    let y = mark(c, t, below);
++    let h = f.cap() + if note.is_empty() { 0 } else { LINE_GAP };
++    let y = clear(c, t, h);
+     let y = line(c, t, t.f.mono_bold, y, what, t.c.fg);
+     if !note.is_empty() {
+         line(c, t, f, y, note, t.c.muted);
+diff --git a/crates/gh0st-store/src/words.rs b/crates/gh0st-store/src/words.rs
+index 0827ae1..5392c92 100644
+--- a/crates/gh0st-store/src/words.rs
++++ b/crates/gh0st-store/src/words.rs
+@@ -79,7 +79,7 @@ pub fn outcome(o: Outcome, op: &str, title: &str) -> String {
+         Outcome::Clock => "The clock is behind: set it in Settings".into(),
+         Outcome::Checksum => format!("{title} didn't match the list. Nothing changed"),
+         Outcome::Changed => format!("{title} changed. Try again"),
+-        Outcome::Depends => format!("{title} needs a package Gh0st OS lacks"),
++        Outcome::Depends => format!("{title} needs a package doodad lacks"),
+         Outcome::Locked => "Another install is running. Try again soon".into(),
+         Outcome::Space => "Not enough space".into(),
+         Outcome::Battery => "Battery low: charge to install".into(),
+diff --git a/crates/gh0st-update/src/packages.rs b/crates/gh0st-update/src/packages.rs
+index 97fa6a3..c6f7ffa 100644
+--- a/crates/gh0st-update/src/packages.rs
++++ b/crates/gh0st-update/src/packages.rs
+@@ -167,7 +167,7 @@ impl Page for Details {
+         ui.readout("Version", &words::versions(p));
+         ui.readout("Download", &update::size_text(p.size));
+         let from = match p.group {
+-            Group::Gh0st => "Gh0st OS",
++            Group::Gh0st => "doodad",
+             Group::Security => "Debian security",
+             Group::System => "Debian",
+         };
+diff --git a/crates/gh0st-update/src/words.rs b/crates/gh0st-update/src/words.rs
+index 6cf4fc0..ee4f9d2 100644
+--- a/crates/gh0st-update/src/words.rs
++++ b/crates/gh0st-update/src/words.rs
+@@ -5,7 +5,7 @@ use gh0st_core::update::{Group, Package, State, is_kernel_set};
+ 
+ pub fn group_name(g: Group) -> &'static str {
+     match g {
+-        Group::Gh0st => "Gh0st OS",
++        Group::Gh0st => "doodad",
+         Group::Security => "Security",
+         Group::System => "System",
+     }
+diff --git a/crates/gh0st/src/store.rs b/crates/gh0st/src/store.rs
+index bc5adf3..4ee7e83 100644
+--- a/crates/gh0st/src/store.rs
++++ b/crates/gh0st/src/store.rs
+@@ -764,7 +764,7 @@ fn gates(sim: &str, a: &App) -> Result<u64, Failure> {
+     // An app that needs a newer Gh0st OS waits for Updates, which installs
+     // the system as a whole.
+     if upgrades_ours(sim) {
+-        return Err((Outcome::Failed, "Update Gh0st OS first".into()));
++        return Err((Outcome::Failed, "Update doodad first".into()));
+     }
+     space_for(sim, a)
+ }
+diff --git a/crates/gh0st/tests/open_sim.rs b/crates/gh0st/tests/open_sim.rs
+index 74eac7e..48d6026 100644
+--- a/crates/gh0st/tests/open_sim.rs
++++ b/crates/gh0st/tests/open_sim.rs
+@@ -453,7 +453,7 @@ fn an_app_on_a_newer_sdk_does_not_open_and_one_on_v1_does() {
+         &shell,
+         &[
+             "Alpha needs SDK v2, this shell knows up to v1",
+-            "toast Alpha needs a newer Gh0st OS",
++            "toast Alpha needs a newer doodad",
+             "started Beta",
+         ],
+     );
+diff --git a/os/packages/gh0st-panel-modules/root/usr/lib/gh0st/boot/gh0st-splash.bin b/os/packages/gh0st-panel-modules/root/usr/lib/gh0st/boot/gh0st-splash.bin
+index b290b1e1abdcc3f062941464542ac762be57cd78..2ffecee2064f8a7ca8c5f4a0c2da9a610c9269d2 100644
+GIT binary patch
+delta 710
+zcmZ4efNk{ywhcO2n-~okH-BLH62kO8cH&13FewEjH-2ORiCZ#)MdT)bVBtrS(*enG
+zGy1)ceIJ{h`#zQd3_v^>n}Gq7hpy6z1ECKjw^>loiYegU?Kzhj7`!qeCcTfXKF`2V
+zeI6SRRb@|Lb}j>hrYl4xLJsIFpksxY0$@&q83nT(MB|eK$#W!1JVw_y@nZnc;8%=f
+z8@%^B$dz+0V;WomH24t6U`<zq>+rb|ze<=X6F)8h8a#_J0Ay#>YnaV*F5kPIoeK#u
+z1_pE<vdZ_db1pk^EH!~R1!2m>k0*czmoR!|=k^3LFn}-!cxCnkdSyb`=sZ-FJ%NyD
+ghNuO}O+P5jC^L!i2GCraRA?%NGirEQ7#JBe0UO%p1poj5
+
+literal 110635
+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
+
+diff --git a/packaging/applications/update.desktop b/packaging/applications/update.desktop
+index 33d5152..f90cac0 100644
+--- a/packaging/applications/update.desktop
++++ b/packaging/applications/update.desktop
+@@ -1,7 +1,7 @@
+ [Desktop Entry]
+ Type=Application
+ Name=Updates
+-Comment=Gh0st OS and every package
++Comment=doodad and every package
+ Exec=/usr/bin/gh0st-update
+ Icon=gh0st:refresh-cw
+ Terminal=false
+-- 
+2.56.1
+

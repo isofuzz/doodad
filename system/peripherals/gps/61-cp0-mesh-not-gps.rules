@@ -1,0 +1,6 @@
+# Mesh radios (Heltec V3, T-Beam: CP210x / CH9102 / CH340 USB serial) are not GPS
+# receivers. Stop gpsd's hotplug and ModemManager from opening them: opening the
+# port resets an ESP32 node. A GPS puck on one of these chips can still be used
+# with the GPS_PORT setting (cp0-apps) or by adding it to DEVICES in /etc/default/gpsd.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ENV{SYSTEMD_WANTS}="", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d4|7523", ENV{SYSTEMD_WANTS}="", ENV{ID_MM_DEVICE_IGNORE}="1"

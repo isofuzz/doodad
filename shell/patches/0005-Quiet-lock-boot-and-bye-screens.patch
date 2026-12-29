@@ -1,0 +1,939 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:23:43 -0800
+Subject: [PATCH] Quiet lock, boot and bye screens
+
+The lock screen goes quiet: the time in bold mono Terminus at a modest
+size, the date in dim lowercase under it, and once Tab then Enter opened
+it a bare password line (dim label, square dots, a thin caret, a 1 px
+rule). Notes say their state by weight, not colour: a refusal in bold, a
+wait plain, the rest dim. At rest what plays and how many notifications
+wait sit on lines of their own. The key row becomes a dim, centred hint
+line. Each state is centred on its own; an open field keeps a row for its
+note so nothing moves when a refusal comes and goes.
+
+The boot splash moves to gh0st-shell (splash.rs) and turns black and
+white whatever the palette, since the firmware draws its first frame
+before any config is read: the mark, "gh0st os" in dim mono and a 1 px
+line with a short segment running along it. The firmware's SPLASH ASM
+program is regenerated to match. The bye screens share its layout:
+"shutting down", "restarting", and a dim "then turn the side switch off"
+when the shell started the shutdown.
+
+The power dialog becomes a square 1 px box: a bold lowercase title, a
+rule, the body in mono and a dim key line. Restart stays on its chip over
+6, now the main look rather than danger.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-shell/examples/mockups.rs        |  16 +-
+ crates/gh0st-shell/src/lib.rs                 |   1 +
+ crates/gh0st-shell/src/lock.rs                | 164 +++++++++++++++++-
+ crates/gh0st-shell/src/power.rs               |  88 ++++++----
+ crates/gh0st-shell/src/run.rs                 |   9 +-
+ crates/gh0st-shell/src/splash.rs              | 140 +++++++++++++++
+ crates/gh0st/src/boot.rs                      |  61 ++-----
+ crates/gh0st/src/boot/firmware.rs             |  12 +-
+ crates/gh0st/tests/power_sim.rs               |   2 +-
+ .../root/usr/lib/gh0st/boot/gh0st-splash.bin  | Bin 110635 -> 110635 bytes
+ 10 files changed, 388 insertions(+), 105 deletions(-)
+ create mode 100644 crates/gh0st-shell/src/splash.rs
+
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index 54bdb95..b882271 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -341,7 +341,7 @@ fn lock(t: &Theme, field: Option<usize>, ready: bool, note: Option<(Tone, &str)>
+         line: None,
+     };
+     let mut c = grounded(t, true);
+-    widgets::lock_screen(&mut c, t, &s, &l);
++    gh0st_shell::lock::draw(&mut c, t, &s, &l);
+     c
+ }
+ 
+@@ -355,7 +355,10 @@ fn lock_playing(t: &Theme, on: bool, title: &str, artist: &str, waiting: usize)
+         artist: artist.into(),
+     };
+     let (icon, text) = gh0st_shell::lock::playing_line(&p);
+-    let count = waiting.to_string();
++    let count = match waiting {
++        1 => "1 notification".to_string(),
++        n => format!("{n} notifications"),
++    };
+     let l = widgets::Lock {
+         clock: "14:32",
+         date: "Sunday 22 November",
+@@ -366,7 +369,7 @@ fn lock_playing(t: &Theme, on: bool, title: &str, artist: &str, waiting: usize)
+         line: Some((icon, &text)),
+     };
+     let mut c = grounded(t, true);
+-    widgets::lock_screen(&mut c, t, &s, &l);
++    gh0st_shell::lock::draw(&mut c, t, &s, &l);
+     c
+ }
+ 
+@@ -491,7 +494,7 @@ fn power(t: &Theme, held: bool) -> Canvas {
+         p.key(&six, 0);
+         p.tick(420);
+     }
+-    let mut s = status(&[], None, "Power");
++    let mut s = status(&[], None, "power");
+     s.icon = "power";
+     let mut c = new_canvas(t);
+     p.draw(&mut c, t, &s);
+@@ -564,9 +567,12 @@ fn every_screen_keeps_the_design_rules() {
+ /// The shell's screens in a palette: the full set in Mint, or in each with
+ /// `all`.
+ /// The boot splash (`gh0st boot`), moving or at rest.
++/// Black and white in every palette, as on the device.
+ fn boot(t: &Theme, phase: Option<u8>) -> Canvas {
++    let mut b = gh0st_shell::splash::theme();
++    b.m = t.m;
+     let mut c = Canvas::new(t.m.width, t.m.height);
+-    widgets::splash(&mut c, t, phase);
++    gh0st_shell::splash::draw(&mut c, &b, phase);
+     c
+ }
+ 
+diff --git a/crates/gh0st-shell/src/lib.rs b/crates/gh0st-shell/src/lib.rs
+index 9132ae3..ee76912 100644
+--- a/crates/gh0st-shell/src/lib.rs
++++ b/crates/gh0st-shell/src/lib.rs
+@@ -19,5 +19,6 @@ pub mod prompt;
+ pub mod run;
+ pub mod services;
+ pub mod sound;
++pub mod splash;
+ pub mod switcher;
+ pub mod tasks;
+diff --git a/crates/gh0st-shell/src/lock.rs b/crates/gh0st-shell/src/lock.rs
+index a5391de..c703b8f 100644
+--- a/crates/gh0st-shell/src/lock.rs
++++ b/crates/gh0st-shell/src/lock.rs
+@@ -5,6 +5,11 @@
+ use gh0st_core::keys::{Key, State, code};
+ use gh0st_core::password::wipe;
+ use gh0st_core::player::Playing;
++use gh0st_ui::Canvas;
++use gh0st_ui::font::Font;
++use gh0st_ui::geom::Rect;
++use gh0st_ui::theme::{self, Theme, Tone};
++use gh0st_ui::widgets::{self, Status};
+ 
+ /// Enter must follow Tab within this.
+ pub const TAB_ENTER_MS: u64 = 2000;
+@@ -176,13 +181,164 @@ pub fn playing_line(p: &Playing) -> (&'static str, String) {
+         .filter(|s| !s.is_empty())
+         .collect();
+     let text = match parts.is_empty() {
+-        true if p.on => "Playing".to_string(),
+-        true => "Paused".to_string(),
++        true if p.on => "playing".to_string(),
++        true => "paused".to_string(),
+         false => parts.join(" \u{b7} "),
+     };
+     (icon, text)
+ }
+ 
++/// The password line's width, label to caret.
++const FIELD_W: i32 = 168;
++/// A typed character: a square dot on the mono grid.
++const DOT: i32 = 3;
++/// One line of text under another, top to top.
++const LINE: i32 = 16;
++/// The date to the password line, and the line's rule to its note.
++const FIELD_GAP: i32 = 18;
++const NOTE_GAP: i32 = 6;
++/// The date to what plays or waits, at rest.
++const REST_GAP: i32 = 16;
++
++/// The lock screen, quiet: the time in mono, the date under it, and below
++/// them a bare password line once Tab then Enter opened it. At rest what
++/// plays and how many notifications wait take its place. The top bar keeps
++/// the battery and the network; the caller passes no dock and no clock.
++pub fn draw(c: &mut Canvas, t: &Theme, s: &Status, l: &widgets::Lock) {
++    c.clear(c.bounds(), t.c.bg);
++    widgets::status_bar(c, t, s);
++    let b = widgets::body(t);
++    let small = t.f.mono;
++    let clock = clock_face(t);
++    // Each state centred on its own. An open field keeps a row for its
++    // note, so a refusal coming and going moves nothing.
++    let rest_rows = l.line.is_some() as i32 + l.note.is_some() as i32;
++    let under = match l.field {
++        Some(_) => FIELD_GAP + LINE + NOTE_GAP + small.cap(),
++        None if rest_rows > 0 => REST_GAP + (rest_rows - 1) * LINE + small.cap(),
++        None => 0,
++    };
++    let block = clock.cap() + 10 + small.cap() + under;
++    let top = b.y + (b.h - block) / 2;
++    let w = clock.measure(l.clock);
++    clock.draw(c, (t.m.width - w) / 2, top + clock.cap(), l.clock, t.c.fg);
++    let date = l.date.to_lowercase();
++    let y = top + clock.cap() + 10;
++    centred(c, t, small, y, &date, t.c.muted);
++    let mut y = y + small.cap();
++    match l.field {
++        Some(n) => {
++            y += FIELD_GAP;
++            let wrong = l.note.is_some_and(|(k, _)| k == Tone::Critical);
++            field(c, t, y, n, l.ready, wrong);
++            y += LINE + NOTE_GAP;
++            if let Some((tone, text)) = l.note {
++                note(c, t, y, tone, text);
++            }
++        }
++        None => {
++            y += REST_GAP;
++            if let Some((icon_name, text)) = l.line {
++                playing(c, t, y, icon_name != "pause", text);
++                y += LINE;
++            }
++            if let Some((tone, text)) = l.note {
++                note(c, t, y, tone, text);
++            }
++        }
++    }
++    let hint = match l.field {
++        None => "tab then enter unlock",
++        Some(_) if l.ready => "enter unlock \u{b7} esc back",
++        Some(_) => "esc back",
++    };
++    let r = Rect::new(0, t.m.height - t.m.hint_h, t.m.width, t.m.hint_h);
++    widgets::text_centre(c, small, r, hint, t.c.muted);
++}
++
++/// The time: crisp mono Terminus at its largest, bold. Modest, not a
++/// poster.
++fn clock_face(t: &Theme) -> Font {
++    theme::TERM_TERMINUS
++        .last()
++        .and_then(|f| f.bold)
++        .unwrap_or(t.f.small_bold)
++}
++
++/// One line of text centred on the screen, its cap from `y`.
++fn centred(c: &mut Canvas, t: &Theme, f: Font, y: i32, s: &str, ink: gh0st_ui::Color) {
++    let r = Rect::new(t.m.margin, y - 3, t.m.width - 2 * t.m.margin, f.cap() + 6);
++    widgets::text_centre(c, f, r, s, ink);
++}
++
++/// A note in weight, not colour: a refusal in bold, a wait plain, the
++/// rest dim.
++fn note(c: &mut Canvas, t: &Theme, y: i32, tone: Tone, text: &str) {
++    let text = text.to_lowercase();
++    let (f, ink) = match tone {
++        Tone::Critical => (t.f.mono_bold, t.c.fg),
++        Tone::Warning => (t.f.mono, t.c.fg),
++        _ => (t.f.mono, t.c.muted),
++    };
++    centred(c, t, f, y, &text, ink);
++}
++
++/// What plays: a dim mark for its state (a triangle, or two bars when
++/// paused), then the track, cut to fit.
++fn playing(c: &mut Canvas, t: &Theme, y: i32, on: bool, text: &str) {
++    let f = t.f.mono;
++    let cell = f.measure(" ");
++    let gw = 2 * cell;
++    let room = t.m.width - 2 * (t.m.margin + 16) - gw;
++    let tw = f.measure(text).min(room);
++    let x = (t.m.width - gw - tw) / 2;
++    if on {
++        let r = Rect::new(x, y - 3, cell, f.cap() + 6);
++        widgets::text_in(c, f, r, "\u{25b6}", t.c.muted);
++    } else {
++        // The mono face has no pause sign.
++        let h = f.cap();
++        c.fill(Rect::new(x + 1, y, 2, h), t.c.muted);
++        c.fill(Rect::new(x + 5, y, 2, h), t.c.muted);
++    }
++    widgets::text_in(
++        c,
++        f,
++        Rect::new(x + gw, y - 3, tw, f.cap() + 6),
++        text,
++        t.c.fg,
++    );
++}
++
++/// The bare password line: a dim label, a square dot a character, a thin
++/// caret while it takes keys, and a rule under it all.
++fn field(c: &mut Canvas, t: &Theme, y: i32, typed: usize, ready: bool, wrong: bool) {
++    let f = t.f.mono;
++    let x0 = (t.m.width - FIELD_W) / 2;
++    let label = "password";
++    let h = f.cap() + 6;
++    let lw = f.measure(label);
++    widgets::text_in(c, f, Rect::new(x0, y - 3, lw, h), label, t.c.muted);
++    let cell = f.measure(" ");
++    let mut x = x0 + lw + cell;
++    let fits = ((x0 + FIELD_W - x - 2 * cell) / cell).max(0) as usize;
++    let ink = if ready { t.c.fg } else { t.c.muted };
++    let dy = y + (f.cap() - DOT) / 2;
++    for _ in 0..typed.min(fits) {
++        c.fill(Rect::new(x + (cell - DOT) / 2, dy, DOT, DOT), ink);
++        x += cell;
++    }
++    if ready {
++        c.fill(Rect::new(x + 1, y - 2, 1, f.cap() + 4), t.c.fg);
++    }
++    let rule = if wrong || ready {
++        t.c.muted
++    } else {
++        t.c.border
++    };
++    c.hline(x0, x0 + FIELD_W, y + f.cap() + 5, rule);
++}
++
+ impl Drop for Lock {
+     fn drop(&mut self) {
+         self.clear();
+@@ -345,8 +501,8 @@ mod tests {
+             playing_line(&p(false, "Song", "")),
+             ("pause", "Song".into())
+         );
+-        assert_eq!(playing_line(&p(true, "", "")).1, "Playing");
+-        assert_eq!(playing_line(&p(false, "", "")).1, "Paused");
++        assert_eq!(playing_line(&p(true, "", "")).1, "playing");
++        assert_eq!(playing_line(&p(false, "", "")).1, "paused");
+     }
+ 
+     #[test]
+diff --git a/crates/gh0st-shell/src/power.rs b/crates/gh0st-shell/src/power.rs
+index 39a3b79..e1b77ed 100644
+--- a/crates/gh0st-shell/src/power.rs
++++ b/crates/gh0st-shell/src/power.rs
+@@ -12,34 +12,27 @@ use gh0st_core::keys::{Key, State, code};
+ use gh0st_ui::Canvas;
+ use gh0st_ui::geom::Rect;
+ use gh0st_ui::theme::Theme;
+-use gh0st_ui::widgets::{self, Chip, Hint, Look, Status};
++use gh0st_ui::widgets::{self, Chip, Look, Status};
+ 
+ /// Under the low battery card's countdown: short enough for the card.
+ pub const LOW_FOOT: &str = "Plug in to cancel.";
+ 
+-const TITLE: &str = "Restart?";
++const TITLE: &str = "restart?";
+ const BODY: &str = "Open apps close first. To power off, turn the side switch off.";
++const KEYS: &str = "hold 6 restart \u{b7} esc cancel";
+ 
+-/// The screen while the system goes down: the mark, the name, and
+-/// restarting or shutting down. Only the side switch cuts the power, so a
+-/// shutdown the shell started (a flat battery) asks for it.
++/// The screen while the system goes down: the mark, and restarting or
++/// shutting down. Only the side switch cuts the power, so a shutdown the
++/// shell started (a flat battery) asks for it.
+ pub fn bye(c: &mut Canvas, t: &Theme, restart: bool, ask_switch: bool) {
+-    let screen = c.bounds();
+-    c.clear(screen, t.c.bg);
+-    let m = widgets::Message {
+-        icon: widgets::LOGO,
+-        tone: Some(gh0st_ui::theme::Tone::Info),
+-        text: "Gh0st OS",
+-        note: if restart {
+-            "Restarting\u{2026}"
+-        } else if ask_switch {
+-            "Shutting down.\nThen turn the side switch off."
+-        } else {
+-            "Shutting down\u{2026}"
+-        },
+-        keys: &[],
++    let (what, note) = if restart {
++        ("restarting", "")
++    } else if ask_switch {
++        ("shutting down", "then turn the side switch off")
++    } else {
++        ("shutting down", "")
+     };
+-    widgets::message(c, t, screen, &m);
++    crate::splash::bye(c, t, what, note);
+ }
+ 
+ #[derive(Debug, PartialEq, Eq)]
+@@ -62,7 +55,7 @@ impl Power {
+     pub fn key(&mut self, k: &Key, now: u64) -> Action {
+         if k.state == State::Release {
+             if self.hold.let_go(k.code) {
+-                return Action::Hint("Hold to restart");
++                return Action::Hint("Hold 6 to restart");
+             }
+             return Action::None;
+         }
+@@ -98,40 +91,59 @@ impl Power {
+         self.hold.at()
+     }
+ 
++    /// A box with square corners: the title, a rule, what restart does, and
++    /// its keys. Restart stays on its chip over 6, which fills while held.
+     pub fn draw(&self, c: &mut Canvas, t: &Theme, status: &Status) {
+         let all = c.bounds();
+         c.clear(all, t.c.bg);
+         widgets::status_bar(c, t, status);
+         let area = widgets::body(t);
++        let pad = BOX_PAD;
+         let w = t.m.width - 2 * t.m.dialog_margin;
+-        let inner = w - 2 * t.m.card_inset;
+-        let lines = crate::prompt::wrap(t.f.small, BODY, inner, 3);
+-        let body_h = lines.len() as i32 * t.m.line_h + t.m.card_gap + t.m.pill_h;
+-        let h = widgets::card_h(t, body_h);
++        let inner = w - 2 * pad;
++        let lines = crate::prompt::wrap(t.f.mono, BODY, inner, 3);
++        let row = t.f.mono.cap() + ROW_GAP;
++        let head = t.f.mono_bold.cap() + 2 * pad - 2;
++        let h = head + 1 + pad + (lines.len() as i32 + 1) * row + ROW_GAP + pad - 2;
+         let room_h = t.m.height - t.m.hint_h - area.y;
+         let r = Rect::new(t.m.dialog_margin, area.y + (room_h - h).max(0) / 2, w, h);
+-        let body = widgets::card(c, t, r, TITLE, t.c.critical);
+-        let mut y = body.y;
++        c.fill(r, t.c.bg);
++        frame(c, r, t.c.border);
++        let x = r.x + pad;
++        let title = Rect::new(x, r.y, inner, head);
++        widgets::text_in(c, t.f.mono_bold, title, TITLE, t.c.fg);
++        let rule = r.y + head;
++        c.hline(r.x, r.right(), rule, t.c.border);
++        let mut y = rule + 1 + pad - 2;
+         for line in &lines {
+-            let lr = Rect::new(body.x, y, body.w, t.m.line_h);
+-            widgets::text_in(c, t.f.small, lr, line, t.c.soft());
+-            y += t.m.line_h;
++            widgets::text_in(c, t.f.mono, Rect::new(x, y, inner, row), line, t.c.fg);
++            y += row;
+         }
+-        let hints = [Hint {
+-            key: "Esc",
+-            label: "cancel",
+-        }];
+-        widgets::key_row(c, t, body.x, body.bottom() - t.m.pill_h, &hints);
++        y += ROW_GAP;
++        widgets::text_in(c, t.f.mono, Rect::new(x, y, inner, row), KEYS, t.c.muted);
+         let restart = Chip {
+             icon: "",
+-            word: "Restart",
+-            look: self.hold.fill().map_or(Look::Danger, Look::Hold),
++            word: "restart",
++            look: self.hold.fill().map_or(Look::Main, Look::Hold),
+         };
+         let none = Chip::default();
+         widgets::action_bar(c, t, &[none, none, restart, none, none]);
+     }
+ }
+ 
++/// Inside the box, from its border.
++const BOX_PAD: i32 = 8;
++/// Between lines of the body, under their caps.
++const ROW_GAP: i32 = 6;
++
++/// A 1 px border inside `r`.
++fn frame(c: &mut Canvas, r: Rect, ink: gh0st_ui::Color) {
++    c.hline(r.x, r.right(), r.y, ink);
++    c.hline(r.x, r.right(), r.bottom() - 1, ink);
++    c.vline(r.x, r.y, r.bottom(), ink);
++    c.vline(r.right() - 1, r.y, r.bottom(), ink);
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -162,7 +174,7 @@ mod tests {
+         assert_eq!(p.key(&key('6', SIX, State::Press), 0), Action::Redraw);
+         assert_eq!(
+             p.key(&key('6', SIX, State::Release), 100),
+-            Action::Hint("Hold to restart")
++            Action::Hint("Hold 6 to restart")
+         );
+         assert_eq!(p.hold_at(), None);
+     }
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index 67a9911..fcbe9d5 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -4254,10 +4254,7 @@ impl Shell {
+             .as_ref()
+             .filter(|_| self.lock_media && !self.lock.field_open() && !no_password)
+             .map(lock::playing_line);
+-        let count = self.notices.len().to_string();
+-        let note = if playing.is_some() {
+-            (!waiting.is_empty()).then_some((Tone::Info, count.as_str()))
+-        } else if !self.lock.field_open() {
++        let note = if !self.lock.field_open() {
+             if no_password {
+                 Some((Tone::Info, "No password set"))
+             } else {
+@@ -4281,7 +4278,7 @@ impl Shell {
+             bell: !self.lock.field_open() && !no_password && !waiting.is_empty(),
+             line: playing.as_ref().map(|(icon, text)| (*icon, text.as_str())),
+         };
+-        widgets::lock_screen(&mut self.canvas, &t, &bar, &l);
++        lock::draw(&mut self.canvas, &t, &bar, &l);
+     }
+ 
+     /// The volume or brightness level in the top bar's place, over an app
+@@ -6906,7 +6903,7 @@ impl Shell {
+                     dock: &[],
+                     front: None,
+                     icon: "power",
+-                    title: "Power",
++                    title: "power",
+                     ..status
+                 };
+                 if let Some(p) = &self.power {
+diff --git a/crates/gh0st-shell/src/splash.rs b/crates/gh0st-shell/src/splash.rs
+new file mode 100644
+index 0000000..c46982d
+--- /dev/null
++++ b/crates/gh0st-shell/src/splash.rs
+@@ -0,0 +1,140 @@
++//! The mark alone on black, with one quiet line under it: the boot splash
++//! (`gh0st boot`, and the firmware's copy of its first frame) and the bye
++//! screens share it, so the device starts and stops in one place.
++
++use gh0st_ui::Canvas;
++use gh0st_ui::font::Font;
++use gh0st_ui::geom::Rect;
++use gh0st_ui::icon::{self, IconSize};
++use gh0st_ui::theme::{self, Theme};
++use gh0st_ui::widgets::{self, LOGO};
++
++/// Under the mark: its name, then the line.
++const NAME: &str = "gh0st os";
++/// The mark's ink to the first line of text.
++const MARK_GAP: i32 = 14;
++/// One text line to the next, baseline to baseline.
++const LINE_GAP: i32 = 16;
++/// The name to the progress line.
++const BAR_GAP: i32 = 12;
++const BAR_W: i32 = 72;
++/// The moving part of the line.
++const SEG_W: i32 = 18;
++
++/// The boot's colours whatever the palette: the firmware draws the first
++/// frame before any config is read, so it can't follow one.
++pub fn theme() -> Theme {
++    let mut p = theme::MINT;
++    p.bg = gh0st_ui::color::hex("#000000");
++    p.fg = gh0st_ui::color::hex("#e8e8e8");
++    p.muted = gh0st_ui::color::hex("#8a8a8a");
++    p.border = gh0st_ui::color::hex("#3a3a3a");
++    Theme::new(p)
++}
++
++/// Draws the mark centred with `below` px under it, on a cleared screen.
++/// Returns the y of the first row under the gap.
++fn mark(c: &mut Canvas, t: &Theme, below: i32) -> i32 {
++    let s = IconSize::Splash as i32;
++    let (top, bottom) = icon::icon(LOGO, IconSize::Splash).map_or((0, s - 1), |m| m.ink_rows());
++    let ink = bottom - top + 1;
++    let y = (c.height() - (ink + MARK_GAP + below)) / 2 - top;
++    let all = c.bounds();
++    c.fill(all, t.c.bg);
++    icon::draw(c, LOGO, IconSize::Splash, (c.width() - s) / 2, y, t.c.fg);
++    y + bottom + 1 + MARK_GAP
++}
++
++/// One centred line of mono text with its top at `y`. Returns the next
++/// line's top.
++fn line(c: &mut Canvas, t: &Theme, f: Font, y: i32, s: &str, ink: gh0st_ui::Color) -> i32 {
++    let h = f.cap() + 4;
++    widgets::text_centre(c, f, Rect::new(0, y - 2, t.m.width, h), s, ink);
++    y + LINE_GAP
++}
++
++/// The boot splash, the whole screen: the mark, its name, and a thin line
++/// under them. With a phase a short segment runs along the line; without
++/// it the line rests empty. Returns the line, the only part that changes
++/// between frames.
++pub fn draw(c: &mut Canvas, t: &Theme, phase: Option<u8>) -> Rect {
++    let f = t.f.mono;
++    let y = mark(c, t, f.cap() + BAR_GAP + 1);
++    line(c, t, f, y, NAME, t.c.muted);
++    let bar = Rect::new((t.m.width - BAR_W) / 2, y + f.cap() + BAR_GAP, BAR_W, 1);
++    progress(c, t, bar, phase);
++    bar
++}
++
++/// Redraws only the line, for the next frame.
++pub fn progress(c: &mut Canvas, t: &Theme, bar: Rect, phase: Option<u8>) {
++    c.fill(bar, t.c.border);
++    if let Some(p) = phase {
++        let x = bar.x + (bar.w - SEG_W) * p as i32 / 255;
++        c.fill(Rect::new(x, bar.y, SEG_W, bar.h), t.c.fg);
++    }
++}
++
++/// The last frame while the system goes down: the mark, what happens, and
++/// a dim note under it when there is one. In the boot's colours on `t`'s
++/// screen, so the device stops as it starts.
++pub fn bye(c: &mut Canvas, t: &Theme, what: &str, note: &str) {
++    let mut b = theme();
++    b.m = t.m;
++    let t = &b;
++    let f = t.f.mono;
++    let below = f.cap() + if note.is_empty() { 0 } else { LINE_GAP };
++    let y = mark(c, t, below);
++    let y = line(c, t, t.f.mono_bold, y, what, t.c.fg);
++    if !note.is_empty() {
++        line(c, t, f, y, note, t.c.muted);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn frames_differ_only_in_the_line() {
++        let t = theme();
++        let mut a = Canvas::new(t.m.width, t.m.height);
++        let bar = draw(&mut a, &t, Some(0));
++        for ph in [Some(128), Some(255), None] {
++            let mut b = Canvas::new(t.m.width, t.m.height);
++            draw(&mut b, &t, ph);
++            for y in 0..t.m.height {
++                for x in 0..t.m.width {
++                    if a.get(x, y) != b.get(x, y) {
++                        assert!(bar.contains(x, y), "{x},{y} changed outside the line");
++                    }
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn the_segment_runs_the_whole_line() {
++        let t = theme();
++        let mut c = Canvas::new(t.m.width, t.m.height);
++        let bar = draw(&mut c, &t, None);
++        let lit = |c: &Canvas| -> Vec<i32> {
++            (bar.x..bar.right())
++                .filter(|&x| c.get(x, bar.y) == t.c.fg)
++                .collect()
++        };
++        assert!(lit(&c).is_empty(), "at rest the line is empty");
++        progress(&mut c, &t, bar, Some(0));
++        assert_eq!(lit(&c).first(), Some(&bar.x));
++        progress(&mut c, &t, bar, Some(255));
++        assert_eq!(lit(&c).last(), Some(&(bar.right() - 1)));
++    }
++
++    #[test]
++    fn the_boot_is_black_and_white() {
++        let t = theme();
++        let mut c = Canvas::new(t.m.width, t.m.height);
++        draw(&mut c, &t, Some(96));
++        assert_eq!(c.get(0, 0), gh0st_ui::color::hex("#000000"));
++    }
++}
+diff --git a/crates/gh0st/src/boot.rs b/crates/gh0st/src/boot.rs
+index 4e90bf4..2abf34a 100644
+--- a/crates/gh0st/src/boot.rs
++++ b/crates/gh0st/src/boot.rs
+@@ -7,10 +7,10 @@
+ #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+ 
+ use gh0st_core::rt;
++use gh0st_shell::splash;
+ use gh0st_ui::canvas::Canvas;
+ use gh0st_ui::geom::Rect;
+ use gh0st_ui::theme::Theme;
+-use gh0st_ui::widgets;
+ use std::path::Path;
+ 
+ #[cfg(test)]
+@@ -101,7 +101,7 @@ fn first_frame<P: Panel>(
+     if !p.try_exclusive() {
+         return None;
+     }
+-    let bar = widgets::splash(c, t, Some(0));
++    let bar = splash::draw(c, t, Some(0));
+     p.flush_all(c);
+     enable();
+     p.present();
+@@ -137,7 +137,7 @@ fn animate<P: Panel>(
+         }
+         let last = now >= end;
+         let ph = (!last).then(|| phase(now - start, timing.sweep));
+-        widgets::splash_bar(c, t, bar, ph);
++        splash::progress(c, t, bar, ph);
+         p.flush(c, bar);
+         p.present();
+         p.share();
+@@ -163,7 +163,7 @@ pub fn main(args: &[String]) -> i32 {
+ /// One sweep as PNGs, to look at on a host.
+ fn sim(dir: &Path) -> i32 {
+     use gh0st_ui::display::{Display, Frames};
+-    let t = Theme::default();
++    let t = splash::theme();
+     let (w, h) = (t.m.width, t.m.height);
+     let mut frames = match Frames::new(dir.to_path_buf(), w, h) {
+         Ok(f) => f,
+@@ -173,15 +173,15 @@ fn sim(dir: &Path) -> i32 {
+         }
+     };
+     let mut c = Canvas::new(w, h);
+-    let bar = widgets::splash(&mut c, &t, Some(0));
++    let bar = splash::draw(&mut c, &t, Some(0));
+     frames.flush_all(&c);
+     let mut ms = TIMING.frame;
+     while ms <= TIMING.sweep {
+-        widgets::splash_bar(&mut c, &t, bar, Some(phase(ms, TIMING.sweep)));
++        splash::progress(&mut c, &t, bar, Some(phase(ms, TIMING.sweep)));
+         frames.flush(&c, bar);
+         ms += TIMING.frame;
+     }
+-    widgets::splash_bar(&mut c, &t, bar, None);
++    splash::progress(&mut c, &t, bar, None);
+     frames.flush(&c, bar);
+     0
+ }
+@@ -249,7 +249,7 @@ mod linux {
+             i.watch(&fb_path, libc::IN_OPEN)?;
+             Ok(i)
+         });
+-        let t = Theme::default();
++        let t = splash::theme();
+         let mut c = Canvas::new(fb.width, fb.height);
+         let Some(bar) = first_frame(&mut fb, &mut c, &t, || enable(&drm_path)) else {
+             say_ready();
+@@ -481,7 +481,7 @@ mod tests {
+     };
+ 
+     fn setup() -> (Theme, Canvas) {
+-        let t = Theme::default();
++        let t = splash::theme();
+         let c = Canvas::new(t.m.width, t.m.height);
+         (t, c)
+     }
+@@ -553,7 +553,7 @@ mod tests {
+         });
+         assert_eq!(stop, Stop::Time);
+         let mut rest = Canvas::new(t.m.width, t.m.height);
+-        widgets::splash(&mut rest, &t, None);
++        splash::draw(&mut rest, &t, None);
+         assert!(
+             c.pixels() == rest.pixels(),
+             "the last frame is the rest frame"
+@@ -570,54 +570,25 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn frames_differ_only_in_the_bar() {
+-        let t = Theme::default();
+-        let mut a = Canvas::new(t.m.width, t.m.height);
+-        let bar = widgets::splash(&mut a, &t, Some(0));
+-        for ph in [Some(128), Some(255), None] {
+-            let mut b = Canvas::new(t.m.width, t.m.height);
+-            widgets::splash(&mut b, &t, ph);
+-            for y in 0..t.m.height {
+-                for x in 0..t.m.width {
+-                    if a.get(x, y) != b.get(x, y) {
+-                        assert!(bar.contains(x, y), "{x},{y} changed outside the bar");
+-                    }
+-                }
+-            }
+-        }
+-    }
+-
+-    #[test]
+-    fn the_mark_sits_centred_with_the_bar_under_it() {
+-        let t = Theme::default();
++    fn the_mark_and_its_line_sit_centred() {
++        let t = splash::theme();
+         let mut c = Canvas::new(t.m.width, t.m.height);
+-        let bar = widgets::splash(&mut c, &t, None);
+-        let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, 0, i32::MAX, 0);
++        let bar = splash::draw(&mut c, &t, None);
++        let (mut x0, mut x1, mut y0) = (i32::MAX, 0, i32::MAX);
+         for y in 0..bar.y {
+             for x in 0..t.m.width {
+                 if c.get(x, y) != t.c.bg {
+                     x0 = x0.min(x);
+                     x1 = x1.max(x);
+                     y0 = y0.min(y);
+-                    y1 = y1.max(y);
+                 }
+             }
+         }
+         let mid = t.m.width - 1;
+         assert!((x0 + x1 - mid).abs() <= 1, "mark spans {x0}..{x1}");
+         assert!((bar.x * 2 + bar.w - t.m.width).abs() <= 1);
+-        let below = t.m.height - 1 - y1;
+-        assert!((y0 - below).abs() <= 1, "mark rows {y0}..{y1}");
+-        assert_eq!(
+-            bar.y,
+-            y1 + 1 + t.m.splash_gap,
+-            "the bar hangs under the mark"
+-        );
+-        let lit = (bar.x..bar.right()).filter(|&x| c.get(x, bar.y + 1) == t.c.fg);
+-        assert_eq!(lit.count(), 0, "the rest frame has no segment");
+-        widgets::splash_bar(&mut c, &t, bar, Some(128));
+-        let lit = (bar.x..bar.right()).filter(|&x| c.get(x, bar.y + 1) == t.c.fg);
+-        assert!(lit.count() > 0, "the segment is white");
++        let below = t.m.height - 1 - bar.y;
++        assert!((y0 - below).abs() <= 2, "ink from {y0}, line at {}", bar.y);
+     }
+ 
+     #[cfg(target_os = "linux")]
+diff --git a/crates/gh0st/src/boot/firmware.rs b/crates/gh0st/src/boot/firmware.rs
+index b4aaef4..b2eed6e 100644
+--- a/crates/gh0st/src/boot/firmware.rs
++++ b/crates/gh0st/src/boot/firmware.rs
+@@ -8,10 +8,10 @@
+ //! The program lives in `gh0st-panel-modules`. This test writes it when
+ //! `GH0ST_SPLASH_WRITE=1`, and otherwise fails if it is out of date.
+ 
++use gh0st_shell::splash;
+ use gh0st_ui::canvas::Canvas;
+ use gh0st_ui::geom::Rect;
+ use gh0st_ui::theme::Theme;
+-use gh0st_ui::widgets;
+ 
+ const FILE: &str = "../../os/packages/gh0st-panel-modules/root/usr/lib/gh0st/boot/gh0st-splash.bin";
+ 
+@@ -118,7 +118,7 @@ impl Program {
+ }
+ 
+ fn program() -> Vec<u8> {
+-    let t = Theme::default();
++    let t = splash::theme();
+     let mut c = Canvas::new(t.m.width, t.m.height);
+     let mut p = Program::new();
+     p.command(SPI, 0, &[0x11]);
+@@ -137,7 +137,7 @@ fn program() -> Vec<u8> {
+ 
+ /// `gh0st boot`'s first frame with the bar's place left empty.
+ fn mark(c: &mut Canvas, t: &Theme) -> Rect {
+-    let bar = widgets::splash(c, t, Some(0));
++    let bar = splash::draw(c, t, Some(0));
+     c.fill(bar, t.c.bg);
+     bar
+ }
+@@ -234,15 +234,15 @@ impl Panel {
+ 
+ #[test]
+ fn it_draws_gh0st_boots_first_frame_without_the_bar() {
+-    let t = Theme::default();
++    let t = splash::theme();
+     let mut c = Canvas::new(t.m.width, t.m.height);
+     let bar = mark(&mut c, &t);
+     let p = Panel::run(&program());
+     assert!(p.on, "the display is never turned on");
+     assert!(p.screen() == c.pixels(), "not the mark alone");
+-    widgets::splash_bar(&mut c, &t, bar, Some(0));
++    splash::progress(&mut c, &t, bar, Some(0));
+     let mut boot = Canvas::new(t.m.width, t.m.height);
+-    widgets::splash(&mut boot, &t, Some(0));
++    splash::draw(&mut boot, &t, Some(0));
+     assert!(
+         c.pixels() == boot.pixels(),
+         "gh0st boot redraws more than the bar"
+diff --git a/crates/gh0st/tests/power_sim.rs b/crates/gh0st/tests/power_sim.rs
+index 5d27dd8..111ccd3 100644
+--- a/crates/gh0st/tests/power_sim.rs
++++ b/crates/gh0st/tests/power_sim.rs
+@@ -72,7 +72,7 @@ fn esc_held_then_restart_held_restarts_and_there_is_no_off() {
+ fn a_chip_let_go_early_says_to_hold_and_does_nothing() {
+     let keys = "wait 500\ndown esc\nwait 900\nup esc\nwait 200\ndown 6\nwait 200\nup 6\nwait 300\n";
+     let out = run("early", keys);
+-    assert!(out.contains("toast Hold to restart"), "{out}");
++    assert!(out.contains("toast Hold 6 to restart"), "{out}");
+     assert!(!out.contains("gh0st shell: power"), "{out}");
+ }
+ 
+diff --git a/os/packages/gh0st-panel-modules/root/usr/lib/gh0st/boot/gh0st-splash.bin b/os/packages/gh0st-panel-modules/root/usr/lib/gh0st/boot/gh0st-splash.bin
+index 53b48f86af7375cc995ea19bd109f2c3f43d9fff..b290b1e1abdcc3f062941464542ac762be57cd78 100644
+GIT binary patch
+literal 110635
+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
+
+literal 110635
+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
+E0TYCrIsgCw
+
+-- 
+2.56.1
+

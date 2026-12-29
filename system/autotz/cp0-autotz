@@ -1,0 +1,291 @@
+#!/usr/bin/python3
+"""cp0-autotz: set the CardputerZero's timezone from where it is.
+
+  cp0-autotz                 one pass: GPS fix -> IP lookup -> leave it alone
+  cp0-autotz --watch-gps N   wait up to N s for a gpsd fix, then one GPS pass
+  cp0-autotz --status        print current zone, settings and debounce state
+  cp0-autotz -n / --dry-run  decide, but don't change anything
+
+Sources, in order (AUTOTZ_SOURCES, default gps,ip):
+  gps  a 2D/3D fix from gpsd (only if gpsd.service is already running), looked up
+       offline with tzfpy. Trusted on the first answer, and for GPS_HOLD hours
+       afterwards an IP answer can't override it (mobile IPs geolocate badly).
+  ip   https://ipinfo.io/timezone (fallback ipapi.co), which returns only a zone
+       name. Skipped when traffic leaves through a tunnel (Tailscale exit node,
+       VPN), since that would be the tunnel's location. Debounced: a new zone has
+       to come back twice, the second check ~15 min after the first.
+
+Settings in ~/.config/cp0/settings of the device user (uid 1000):
+  AUTOTZ=off               disable entirely
+  AUTOTZ_SOURCES=gps       only GPS (no network lookup), or ip, or gps,ip
+Coordinates are never stored or logged. One journal line per change.
+
+Test hooks (env): AUTOTZ_TEST_FIX="lat,lon" stands in for gpsd, AUTOTZ_TEST_IP=Zone
+stands in for the web lookup, AUTOTZ_STATE=path moves the state file.
+See README.md next to this file in the cardputer repo (system/autotz/).
+"""
+import json
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+LIB = "/opt/cp0-autotz/lib"            # tzfpy (pip --target), only loaded on a fix
+STATE = os.environ.get("AUTOTZ_STATE", "/var/lib/cp0-autotz/state.json")
+IP_URLS = ("https://ipinfo.io/timezone", "https://ipapi.co/timezone/")
+GPS_HOLD = 6 * 3600                     # s an IP answer can't override a GPS one
+IP_MIN_GAP = 10 * 60                    # s between IP lookups (NM fires in bursts)
+CONFIRM_AFTER = "15min"
+ZONE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(/[A-Za-z0-9_+-]+){0,2}$")
+
+DRY = False
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def settings():
+    path = os.environ.get("AUTOTZ_SETTINGS")
+    if not path:
+        try:
+            path = os.path.join(pwd.getpwuid(1000).pw_dir, ".config/cp0/settings")
+        except KeyError:
+            path = ""
+    out = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    out[k.strip()] = v.strip()
+    except OSError:
+        pass
+    for k in ("AUTOTZ", "AUTOTZ_SOURCES"):      # env wins (tests, one-off runs)
+        if k in os.environ:
+            out[k] = os.environ[k]
+    return out
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    if DRY and "AUTOTZ_STATE" not in os.environ:   # dry tests may keep a scratch state
+        return
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def valid_zone(z):
+    return bool(z and ZONE_RE.match(z) and os.path.isfile("/usr/share/zoneinfo/" + z))
+
+
+def current_zone():
+    try:
+        link = os.readlink("/etc/localtime")
+        return link.split("zoneinfo/", 1)[1] if "zoneinfo/" in link else ""
+    except OSError:
+        return ""
+
+
+def set_zone(zone, src):
+    cur = current_zone()
+    if zone == cur:
+        return False
+    if DRY:
+        log(f"would set timezone {cur or '?'} -> {zone} (source: {src})")
+        return True
+    r = subprocess.run(["timedatectl", "set-timezone", zone], capture_output=True, text=True)
+    if r.returncode:
+        log(f"timedatectl set-timezone {zone} failed: {r.stderr.strip()}")
+        return False
+    log(f"timezone {cur or '?'} -> {zone} (source: {src}); running apps see it on next launch")
+    return True
+
+
+# --- GPS ------------------------------------------------------------------
+
+def gpsd_running():
+    if "AUTOTZ_TEST_FIX" in os.environ:
+        return True
+    # is-active, not a connect: connecting to gpsd.socket would start gpsd for nothing
+    return subprocess.run(["systemctl", "is-active", "--quiet", "gpsd.service"]).returncode == 0
+
+
+def gps_fix(timeout):
+    """(lat, lon) from gpsd within timeout s, or None. Kept in memory only."""
+    test = os.environ.get("AUTOTZ_TEST_FIX")
+    if test:
+        lat, lon = (float(x) for x in test.split(","))
+        return lat, lon
+    end = time.monotonic() + timeout
+    for _ in range(3):                  # gpsd may still be opening its socket
+        try:
+            s = socket.create_connection(("127.0.0.1", 2947), timeout=5)
+            break
+        except OSError:
+            time.sleep(2)
+    else:
+        return None
+    try:
+        with s:
+            s.sendall(b'?WATCH={"enable":true,"json":true};\n')
+            f = s.makefile("r", encoding="ascii", errors="replace")
+            while time.monotonic() < end:
+                s.settimeout(max(1.0, end - time.monotonic()))
+                try:
+                    line = f.readline()
+                except (socket.timeout, OSError):
+                    return None
+                if not line:
+                    return None
+                if '"TPV"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("mode", 0) >= 2 and "lat" in o and "lon" in o:
+                    return o["lat"], o["lon"]
+    except OSError:
+        return None
+    return None
+
+
+def zone_at(lat, lon):
+    if LIB not in sys.path:
+        sys.path.insert(0, LIB)
+    try:
+        from tzfpy import get_tz
+    except ImportError:
+        log(f"gps: tzfpy not installed in {LIB} (re-run install.sh online); skipping")
+        return None
+    z = get_tz(lon, lat)                # tzfpy takes (lng, lat)
+    return z if valid_zone(z) else None
+
+
+def try_gps(st, timeout, watching=False):
+    if not watching and not gpsd_running():
+        return None
+    fix = gps_fix(timeout)
+    if not fix:
+        return None
+    zone = zone_at(*fix)
+    del fix
+    if not zone:
+        return None
+    st["gps_zone"], st["gps_at"] = zone, int(time.time())
+    st.pop("pending", None)
+    set_zone(zone, "gps")
+    return zone
+
+
+# --- IP -------------------------------------------------------------------
+
+def tunnelled():
+    """Default route goes through Tailscale (exit node) or a VPN interface."""
+    r = subprocess.run(["ip", "route", "get", "1.1.1.1"], capture_output=True, text=True)
+    m = re.search(r"\bdev (\S+)", r.stdout)
+    return bool(m and re.match(r"(tailscale|wg|tun|tap|ppp)", m.group(1)))
+
+
+def ip_zone():
+    test = os.environ.get("AUTOTZ_TEST_IP")
+    if test is not None:
+        return test if valid_zone(test) else None
+    for url in IP_URLS:
+        req = urllib.request.Request(url, headers={"User-Agent": "curl/8", "Accept": "text/plain"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                z = r.read(64).decode("ascii", "replace").strip()
+        except Exception:  # noqa: BLE001  (offline, rate-limited, captive portal)
+            continue
+        if valid_zone(z):
+            return z
+    return None
+
+
+def schedule_confirm():
+    if DRY or "AUTOTZ_TEST_IP" in os.environ:
+        return
+    subprocess.run(["systemd-run", "--quiet", "--unit=cp0-autotz-confirm",
+                    f"--on-active={CONFIRM_AFTER}", "--timer-property=AccuracySec=1min",
+                    "--timer-property=RemainAfterElapse=no",
+                    "systemctl", "start", "--no-block", "cp0-autotz.service"],
+                   capture_output=True)
+
+
+def try_ip(st):
+    now = int(time.time())
+    if now - st.get("gps_at", 0) < GPS_HOLD:
+        return None                     # a recent GPS answer wins
+    pending = st.get("pending")
+    if not pending and now - st.get("ip_at", 0) < IP_MIN_GAP:
+        return None
+    if tunnelled():
+        return None
+    zone = ip_zone()
+    st["ip_at"] = now
+    if not zone:
+        return None
+    if zone == current_zone():
+        st.pop("pending", None)
+        return zone
+    if pending == zone:
+        st.pop("pending", None)
+        set_zone(zone, "ip, confirmed twice")
+        return zone
+    st["pending"] = zone
+    log(f"ip lookup says {zone} (now {current_zone() or '?'}); confirming in {CONFIRM_AFTER}")
+    schedule_confirm()
+    return zone
+
+
+# --- main -----------------------------------------------------------------
+
+def main(argv):
+    global DRY
+    DRY = "-n" in argv or "--dry-run" in argv
+    cfg = settings()
+    st = load_state()
+    if "--status" in argv:
+        print(json.dumps({"zone": current_zone(), "AUTOTZ": cfg.get("AUTOTZ", "on"),
+                          "AUTOTZ_SOURCES": cfg.get("AUTOTZ_SOURCES", "gps,ip"),
+                          "state": st}, indent=1))
+        return 0
+    if cfg.get("AUTOTZ", "on").lower() in ("off", "0", "no", "false"):
+        return 0
+    sources = [s.strip() for s in cfg.get("AUTOTZ_SOURCES", "gps,ip").lower().split(",")]
+    if "--watch-gps" in argv:
+        if "gps" not in sources:
+            return 0
+        i = argv.index("--watch-gps")
+        wait = int(argv[i + 1]) if i + 1 < len(argv) else 900
+        try_gps(st, wait, watching=True)  # started by gpsd itself
+        save_state(st)
+        return 0
+    for src in sources:
+        if src == "gps" and try_gps(st, 6):
+            break
+        if src == "ip" and try_ip(st):
+            break
+    save_state(st)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

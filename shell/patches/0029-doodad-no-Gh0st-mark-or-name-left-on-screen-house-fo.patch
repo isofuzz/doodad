@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:17:01 -0800
+Subject: [PATCH] doodad: no Gh0st mark or name left on screen; house for the
+ home slot, lower-case places
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-core/src/hidgadget.rs        |  4 +-
+ crates/gh0st-files/src/app.rs             | 12 +++---
+ crates/gh0st-keyring/src/app.rs           |  9 +++-
+ crates/gh0st-settings/src/model/pages.rs  | 20 +++++++--
+ crates/gh0st-settings/src/setup/finish.rs |  3 +-
+ crates/gh0st-settings/src/setup/tour.rs   |  4 +-
+ crates/gh0st-ui/src/widgets.rs            | 50 +++++++++++++++++------
+ crates/gh0st-update/src/app.rs            |  8 ++--
+ crates/gh0st-update/src/packages.rs       |  2 +-
+ crates/gh0st-update/src/words.rs          |  8 ++--
+ crates/gh0st/src/update/mod.rs            |  8 ++--
+ 11 files changed, 85 insertions(+), 43 deletions(-)
+
+diff --git a/crates/gh0st-core/src/hidgadget.rs b/crates/gh0st-core/src/hidgadget.rs
+index ccc697b..584f3f7 100644
+--- a/crates/gh0st-core/src/hidgadget.rs
++++ b/crates/gh0st-core/src/hidgadget.rs
+@@ -20,8 +20,8 @@ pub const HIDG_CLASS: &str = "/sys/class/hidg";
+ /// use. Nothing here names the device or the person: the serial is fixed.
+ const VENDOR: &str = "0x1d6b";
+ const PRODUCT: &str = "0x0104";
+-const MANUFACTURER: &str = "Gh0st";
+-const PRODUCT_NAME: &str = "Gh0st Keyboard";
++const MANUFACTURER: &str = "doodad";
++const PRODUCT_NAME: &str = "doodad keyboard";
+ const SERIAL: &str = "gh0st";
+ 
+ pub struct Function {
+diff --git a/crates/gh0st-files/src/app.rs b/crates/gh0st-files/src/app.rs
+index 2edcd00..76a0594 100644
+--- a/crates/gh0st-files/src/app.rs
++++ b/crates/gh0st-files/src/app.rs
+@@ -3772,12 +3772,12 @@ impl Files {
+             let labels: Vec<(String, String, &str)> = places
+                 .iter()
+                 .map(|p| match p {
+-                    Place::Home => ("Home".into(), String::new(), "house"),
+-                    Place::Card => ("Card".into(), String::new(), "hard-drive"),
++                    Place::Home => ("home".into(), String::new(), "house"),
++                    Place::Card => ("card".into(), String::new(), "hard-drive"),
+                     Place::Drive(i) => {
+                         let d = &self.drive_rows[*i];
+                         let v = if self.ejecting.as_ref().is_some_and(|e| e.1 == d.disk) {
+-                            "Ejecting…".to_string()
++                            "ejecting…".to_string()
+                         } else if d.read_only {
+                             "read only".into()
+                         } else {
+@@ -3787,8 +3787,8 @@ impl Files {
+                         };
+                         (d.name.clone(), v, "usb")
+                     }
+-                    Place::Downloads => ("Downloads".into(), String::new(), "download"),
+-                    Place::Recent => ("Recent".into(), String::new(), "clock"),
++                    Place::Downloads => ("downloads".into(), String::new(), "download"),
++                    Place::Recent => ("recent".into(), String::new(), "clock"),
+                     Place::Trash => {
+                         let n = self.trash_n;
+                         let v = if n == 0 {
+@@ -3796,7 +3796,7 @@ impl Files {
+                         } else {
+                             n.to_string()
+                         };
+-                        ("Trash".into(), v, "trash-2")
++                        ("trash".into(), v, "trash-2")
+                     }
+                     Place::Server(i) => {
+                         let srv = &self.servers[*i];
+diff --git a/crates/gh0st-keyring/src/app.rs b/crates/gh0st-keyring/src/app.rs
+index fe34598..1dfe908 100644
+--- a/crates/gh0st-keyring/src/app.rs
++++ b/crates/gh0st-keyring/src/app.rs
+@@ -196,7 +196,14 @@ impl Page for Home {
+     fn draw(&self, ui: &mut Ui) {
+         match self.state {
+             State::Absent => ui.message("key-round", "The keyring isn't running."),
+-            State::Locked => ui.message("lock", "Locked. Unlock it with your password."),
++            State::Locked => ui.message(
++                "lock",
++                if std::path::Path::new("/usr/bin/doodad-lock").exists() {
++                    "Locked. Unlock it with your passphrase."
++                } else {
++                    "Locked. Unlock it with your password."
++                },
++            ),
+             State::Open => {
+                 let (pw, wifi) = self.counts();
+                 let (pw, wifi, access) =
+diff --git a/crates/gh0st-settings/src/model/pages.rs b/crates/gh0st-settings/src/model/pages.rs
+index aecd5d9..4ccc991 100644
+--- a/crates/gh0st-settings/src/model/pages.rs
++++ b/crates/gh0st-settings/src/model/pages.rs
+@@ -2687,15 +2687,27 @@ mod tests {
+         assert_eq!(d[at + 1], "PIN");
+         assert_eq!(d[at + 2], "Encryption");
+         assert!(!d.contains(&"Password".to_string()));
+-        assert!(!d.contains(&"Unlock with password".to_string()), "doodad always asks");
++        assert!(
++            !d.contains(&"Unlock with password".to_string()),
++            "doodad always asks"
++        );
+         let p = build(&PageId::System, &s);
+-        assert_eq!(p.item(at + 1).unwrap().value, Value::TextChevron("on".into()));
+-        assert_eq!(p.item(at + 2).unwrap().value, Value::Text("6 folders".into()));
++        assert_eq!(
++            p.item(at + 1).unwrap().value,
++            Value::TextChevron("on".into())
++        );
++        assert_eq!(
++            p.item(at + 2).unwrap().value,
++            Value::Text("6 folders".into())
++        );
+         assert_eq!(p.item(at + 2).unwrap().act, Act::None);
+         assert_eq!(Doodad::parse("", "3"), None, "not installed");
+         assert_eq!(
+             Doodad::parse("secret=passphrase unlocked=0 open=0 pin=none", ""),
+-            Some(Doodad { pin: false, folders: 0 })
++            Some(Doodad {
++                pin: false,
++                folders: 0
++            })
+         );
+     }
+ 
+diff --git a/crates/gh0st-settings/src/setup/finish.rs b/crates/gh0st-settings/src/setup/finish.rs
+index 07ba874..1da609f 100644
+--- a/crates/gh0st-settings/src/setup/finish.rs
++++ b/crates/gh0st-settings/src/setup/finish.rs
+@@ -4,7 +4,6 @@
+ use super::{HELPER, Shared, failure};
+ use gh0st_app::prelude::*;
+ use gh0st_core::sysconf;
+-use gh0st_ui::widgets;
+ 
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ enum Phase {
+@@ -236,5 +235,5 @@ impl Page for Finish {
+ 
+ /// The mark and "Starting", the whole screen, while the shell comes up.
+ pub fn starting(ui: &mut Ui) {
+-    ui.notice(widgets::LOGO, Some(Tone::Ok), "Starting\u{2026}", "", &[]);
++    ui.notice("", Some(Tone::Ok), "Starting\u{2026}", "", &[]);
+ }
+diff --git a/crates/gh0st-settings/src/setup/tour.rs b/crates/gh0st-settings/src/setup/tour.rs
+index 34fbb4e..e6cc29e 100644
+--- a/crates/gh0st-settings/src/setup/tour.rs
++++ b/crates/gh0st-settings/src/setup/tour.rs
+@@ -122,7 +122,7 @@ impl Page for Welcome {
+ 
+     fn draw(&self, ui: &mut Ui) {
+         ui.notice(
+-            widgets::LOGO,
++            "",
+             Some(Tone::Info),
+             "Welcome to doodad",
+             "We know nothing about you.\nLet's keep it that way.",
+@@ -352,7 +352,7 @@ impl Page for Lesson {
+     fn draw(&self, ui: &mut Ui) {
+         if self.n == 8 {
+             return ui.notice(
+-                widgets::LOGO,
++                "",
+                 Some(Tone::Ok),
+                 "Training complete",
+                 "You were never here.\nUnlocked: Phantom, a palette for ghosts.",
+diff --git a/crates/gh0st-ui/src/widgets.rs b/crates/gh0st-ui/src/widgets.rs
+index de49d22..36d7128 100644
+--- a/crates/gh0st-ui/src/widgets.rs
++++ b/crates/gh0st-ui/src/widgets.rs
+@@ -92,6 +92,17 @@ pub const BACK_ICON: &str = "arrow-left";
+ /// The shell's mark, where pt35 has its skull.
+ pub const LOGO: &str = "gh0st-components";
+ 
++/// What the top bar's first slot shows when the screen names no icon of
++/// its own (home, the lock, an app without one). It is the home slot too:
++/// a press goes home. doodad has no logo, so not Gh0st's mark.
++pub enum HomeMark {
++    None,
++    Icon(&'static str),
++    Text(&'static str),
++}
++
++pub const HOME_MARK: HomeMark = HomeMark::Icon("house");
++
+ /// Body area between the two bars.
+ pub fn body(t: &Theme) -> Rect {
+     Rect::new(0, t.m.bar_h, t.m.width, t.m.height - t.m.bar_h - t.m.hint_h)
+@@ -345,7 +356,7 @@ fn draw_status(
+     let home = s.front == Some(0);
+     let (mark, ink) = if s.icon.is_empty() {
+         (
+-            LOGO,
++            "",
+             if home || s.dock.is_empty() {
+                 t.c.fg
+             } else {
+@@ -357,14 +368,20 @@ fn draw_status(
+     } else {
+         (s.icon, t.c.muted)
+     };
+-    icon::draw(
+-        c,
+-        mark,
+-        IconSize::Tiny,
+-        t.m.pad,
+-        y + (t.m.slot_h - logo) / 2,
+-        ink,
+-    );
++    let my = y + (t.m.slot_h - logo) / 2;
++    match (mark, HOME_MARK) {
++        ("", HomeMark::None) => {}
++        ("", HomeMark::Icon(name)) => {
++            icon::draw(c, name, IconSize::Tiny, t.m.pad, my, ink);
++        }
++        ("", HomeMark::Text(word)) => {
++            let f = t.f.small_bold;
++            text_in(c, f, Rect::new(t.m.pad, y, logo + 4, t.m.slot_h), word, ink);
++        }
++        (name, _) => {
++            icon::draw(c, name, IconSize::Tiny, t.m.pad, my, ink);
++        }
++    }
+     let side = (t.m.slot_w - logo) / 2;
+     if home {
+         front_mark(c, t, t.m.pad - side, t.m.slot_w);
+@@ -2409,10 +2426,17 @@ pub fn message(c: &mut Canvas, t: &Theme, area: Rect, m: &Message) -> Option<(i3
+     } else {
+         IconSize::Medium
+     };
+-    let s = size as i32;
+-    let top = area.y + (area.h - s - rest).max(0) / 2;
+-    icon::draw(c, icon_name, size, area.x + (area.w - s) / 2, top, ink);
+-    let tr = Rect::new(area.x + 12, top + s + 8, area.w - 24, 18);
++    // No icon: the words alone, centred, as on doodad's boot screen.
++    let (s, gap) = if icon_name.is_empty() {
++        (0, 0)
++    } else {
++        (size as i32, 8)
++    };
++    let top = area.y + (area.h - s - gap - (rest - 8)).max(0) / 2;
++    if s > 0 {
++        icon::draw(c, icon_name, size, area.x + (area.w - s) / 2, top, ink);
++    }
++    let tr = Rect::new(area.x + 12, top + s + gap, area.w - 24, 18);
+     text_centre(c, t.f.body_bold, tr, text, t.c.fg);
+     let mut y = tr.bottom();
+     for line in &lines {
+diff --git a/crates/gh0st-update/src/app.rs b/crates/gh0st-update/src/app.rs
+index eed73c0..483a2d9 100644
+--- a/crates/gh0st-update/src/app.rs
++++ b/crates/gh0st-update/src/app.rs
+@@ -186,7 +186,7 @@ impl Updates {
+         let mut line = format!("{} to download.", update::size_text(st.download()));
+         match st.needs() {
+             Restart::Device => line.push_str(" The device restarts at the end."),
+-            Restart::Shell => line.push_str(" Gh0st restarts at the end."),
++            Restart::Shell => line.push_str(" The shell restarts at the end."),
+             Restart::None => {}
+         }
+         cx.ask(ASK_INSTALL, Dialog::confirm(&title, &line).yes("install"));
+@@ -553,7 +553,7 @@ impl Page for Updates {
+                         "gh0st.service",
+                     ]));
+                 } else if code != Some(0) {
+-                    cx.toast_tone(Tone::Critical, "Couldn't restart Gh0st");
++                    cx.toast_tone(Tone::Critical, "Couldn't restart the shell");
+                 }
+             }
+             return;
+@@ -682,8 +682,8 @@ impl Page for Updates {
+                 let (note, key) = match r {
+                     Restart::Device => ("Restart to start the new system", "restart"),
+                     _ => (
+-                        "Restarting Gh0st closes open apps\nand locks the screen",
+-                        "restart Gh0st",
++                        "Restarting the shell closes open apps\nand locks the screen",
++                        "restart the shell",
+                     ),
+                 };
+                 ui.notice(
+diff --git a/crates/gh0st-update/src/packages.rs b/crates/gh0st-update/src/packages.rs
+index c6f7ffa..d249fb6 100644
+--- a/crates/gh0st-update/src/packages.rs
++++ b/crates/gh0st-update/src/packages.rs
+@@ -180,7 +180,7 @@ impl Page for Details {
+ fn after(r: Restart) -> &'static str {
+     match r {
+         Restart::Device => "The device restarts",
+-        Restart::Shell => "Gh0st restarts",
++        Restart::Shell => "the shell restarts",
+         Restart::None => "Nothing",
+     }
+ }
+diff --git a/crates/gh0st-update/src/words.rs b/crates/gh0st-update/src/words.rs
+index ee4f9d2..502261f 100644
+--- a/crates/gh0st-update/src/words.rs
++++ b/crates/gh0st-update/src/words.rs
+@@ -13,7 +13,7 @@ pub fn group_name(g: Group) -> &'static str {
+ 
+ pub fn group_icon(g: Group) -> &'static str {
+     match g {
+-        Group::Gh0st => "gh0st-components",
++        Group::Gh0st => "square-terminal",
+         Group::Security => "shield",
+         Group::System => "package",
+     }
+@@ -44,7 +44,7 @@ pub fn group_note(packages: &[&Package]) -> String {
+             parts.insert(
+                 0,
+                 format!(
+-                    "Gh0st {} → {}",
++                    "doodad {} → {}",
+                     short_version(&p.from),
+                     short_version(&p.to)
+                 ),
+@@ -115,7 +115,7 @@ pub fn unused(n: usize) -> String {
+ /// The caption of the up-to-date screen: the version and the last check.
+ pub fn current_note(st: &State, gh0st: &str, now: u64, h24: bool) -> String {
+     let mut s = format!(
+-        "Gh0st {} · {}",
++        "doodad {} · {}",
+         short_version(gh0st),
+         channel_name(&st.channel)
+     );
+@@ -177,7 +177,7 @@ mod tests {
+         let t = pkg("gh0st-term", "", "0.5.0");
+         assert_eq!(
+             group_note(&[&t, &k, &m, &g]),
+-            "Gh0st 0.4.1 → 0.5.0, gh0st-term, kernel 6.18.60"
++            "doodad 0.4.1 → 0.5.0, gh0st-term, kernel 6.18.60"
+         );
+     }
+ 
+diff --git a/crates/gh0st/src/update/mod.rs b/crates/gh0st/src/update/mod.rs
+index 8a5a51e..f075fef 100644
+--- a/crates/gh0st/src/update/mod.rs
++++ b/crates/gh0st/src/update/mod.rs
+@@ -1256,7 +1256,7 @@ fn post_notices(dir: &Path, st: &State) {
+         title: "Restart to finish updating".into(),
+         body: match st.restart {
+             Restart::Device => "The new kernel and system start then".into(),
+-            _ => "Gh0st restarts. Open apps close".into(),
++            _ => "The shell restarts. Open apps close".into(),
+         },
+         tone: notify::Tone::Warning,
+         // The install's time, as `update::restart_done` counts: the shell
+@@ -1289,11 +1289,11 @@ fn post_notices(dir: &Path, st: &State) {
+ /// looks in Settings instead of getting a toast.
+ const POST_READY: bool = false;
+ 
+-/// "Gh0st 0.5, 3 security fixes · 34 MB"
++/// "doodad 0.5, 3 security fixes · 34 MB"
+ fn summary(st: &State) -> String {
+     let mut parts = Vec::new();
+     if let Some(g) = st.packages.iter().find(|p| p.name == "gh0st") {
+-        parts.push(format!("Gh0st {}", short_version(&g.to)));
++        parts.push(format!("doodad {}", short_version(&g.to)));
+     }
+     if st.kernel() {
+         parts.push("new kernel".into());
+@@ -1426,7 +1426,7 @@ mod tests {
+         };
+         assert_eq!(
+             summary(&st),
+-            "Gh0st 0.5.0, new kernel, 2 security fixes · 29 MB"
++            "doodad 0.5.0, new kernel, 2 security fixes · 29 MB"
+         );
+         let small = State {
+             packages: vec![pkg("tzdata", Group::System, 300_000)],
+-- 
+2.56.1
+

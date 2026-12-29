@@ -1,0 +1,9 @@
+# UF2 bootloader drives -> plugdev, so the flasher app can copy a .uf2 onto them
+# with mtools (no mount, no root; gh0st apps can't sudo). Matched by the USB
+# vendor of the parent device: Raspberry Pi (RP2040/RP2350 BOOTSEL), Seeed
+# (XIAO nRF52840/SAMD21/RP2040), Adafruit (nRF52/SAMD UF2 bootloaders), Nordic.
+# Install: sudo cp 61-cp0-uf2.rules /etc/udev/rules.d/ && sudo udevadm control --reload
+SUBSYSTEM=="block", ATTRS{idVendor}=="2e8a", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="block", ATTRS{idVendor}=="2886", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="block", ATTRS{idVendor}=="239a", GROUP="plugdev", MODE="0660"
+SUBSYSTEM=="block", ATTRS{idVendor}=="1915", GROUP="plugdev", MODE="0660"

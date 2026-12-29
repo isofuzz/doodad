@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:54:05 -0800
+Subject: [PATCH] Sim tests: count the home menu's Move and Rename rows
+
+0002 put Move and Rename under Pin, so Folder, Layout, Sort and Power
+each sit two rows lower.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st/tests/bar_sim.rs   | 13 +++++++------
+ crates/gh0st/tests/power_sim.rs |  5 +++--
+ 2 files changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/crates/gh0st/tests/bar_sim.rs b/crates/gh0st/tests/bar_sim.rs
+index 999255c..dd3ceb2 100644
+--- a/crates/gh0st/tests/bar_sim.rs
++++ b/crates/gh0st/tests/bar_sim.rs
+@@ -273,7 +273,7 @@ fn a_click_on_a_side_card_of_the_row_opens_it_though_the_row_centres_it() {
+ fn choosing_home_sort_saves_the_preference() {
+     let s = Sim::new("homesort");
+     s.app("a", "Alpha", "", "", &["exit".into()]);
+-    s.run("wait 600\n8\nwait 100\ndown down\nup down\ndown down\nup down\ndown down\nup down\nenter\nwait 200\n");
++    s.run("wait 600\n8\nwait 100\ndown\ndown\ndown\ndown\ndown\nenter\nwait 200\n");
+     let config =
+         std::fs::read_to_string(s.dir.join("home/.config/cardputerzero/config.json")).unwrap();
+     assert!(config.contains("\"home_sort\": \"name\""), "{config}");
+@@ -637,9 +637,10 @@ fn the_right_button_opens_home_s_menu_as_8_does_and_a_row_click_runs_it() {
+     let s = many("rmenu", 3);
+     let t = theme();
+     let (x, y) = tile(1);
+-    // The menu fills the body, as key 8 opens it. The third row is Layout.
++    // The menu fills the body, as key 8 opens it. The fifth row is Layout
++    // (Move and Rename sit under Pin).
+     let body = gh0st_ui::widgets::body(&t);
+-    let ly = body.y + 2 * t.m.menu_row_h + t.m.menu_row_h / 2;
++    let ly = body.y + 4 * t.m.menu_row_h + t.m.menu_row_h / 2;
+     let keys = format!("wait 600\nrclick {x} {y}\nwait 200\nclick 40 {ly}\nwait 300\n");
+     let (_, shell) = s.run(&keys);
+     assert!(shell.contains(&format!("home menu at {x} {y}")), "{shell}");
+@@ -691,13 +692,13 @@ fn folders(s: &Sim) -> Vec<String> {
+ fn the_menu_s_folder_row_steps_the_same_app_through_the_folders() {
+     let s = foldered("folderstep");
+     let (_, shell) =
+-        s.run("wait 600\n8\nwait 100\ndown\nright\nwait 200\nright\nwait 200\nesc\nwait 200\n");
++        s.run("wait 600\n8\nwait 100\ndown\ndown\ndown\nright\nwait 200\nright\nwait 200\nesc\nwait 200\n");
+     assert_eq!(folders(&s), ["Tools", "Media", "Tools"], "{shell}");
+     assert!(shell.contains("toast In Media on home"), "{shell}");
+     assert!(shell.contains("toast In Tools on home"), "{shell}");
+     // Left from no folder wraps to the last, Tools, then Media.
+     let s = foldered("folderleft");
+-    s.run("wait 600\n8\nwait 100\ndown\nleft\nwait 200\nleft\nwait 200\n");
++    s.run("wait 600\n8\nwait 100\ndown\ndown\ndown\nleft\nwait 200\nleft\nwait 200\n");
+     assert_eq!(folders(&s), ["Media", "Media", "Tools"]);
+ }
+ 
+@@ -707,7 +708,7 @@ fn the_menu_s_folder_row_steps_the_same_app_through_the_folders() {
+ fn a_folder_emptied_by_a_step_is_still_there_to_step_back_to() {
+     let s = foldered("folderlone");
+     let (_, shell) = s.run(
+-        "wait 600\nright\nright\nenter\nwait 300\n8\nwait 100\ndown\n\
++        "wait 600\nright\nright\nenter\nwait 300\n8\nwait 100\ndown\ndown\ndown\n\
+          right\nwait 200\nleft\nwait 200\nesc\nwait 200\n",
+     );
+     assert!(shell.contains("toast On home, in no folder"), "{shell}");
+diff --git a/crates/gh0st/tests/power_sim.rs b/crates/gh0st/tests/power_sim.rs
+index 111ccd3..e3931b0 100644
+--- a/crates/gh0st/tests/power_sim.rs
++++ b/crates/gh0st/tests/power_sim.rs
+@@ -95,8 +95,9 @@ fn esc_held_out_of_search_opens_nothing() {
+ /// Power in home's menu opens the same dialog, and Esc closes it.
+ #[test]
+ fn the_menu_opens_the_dialog_and_esc_closes_it() {
+-    // 8 opens the menu; Power is its last row, the eighth.
+-    let rows = "down down\nup down\n".repeat(7);
++    // 8 opens the menu; Power is its last row, the tenth (Move and Rename
++    // sit under Pin).
++    let rows = "down down\nup down\n".repeat(9);
+     let keys = format!(
+         "wait 500\n8\nwait 100\n{rows}enter\nwait 200\nesc\nwait 200\ndown 6\nwait 900\nup 6\nwait 300\n"
+     );
+-- 
+2.56.1
+

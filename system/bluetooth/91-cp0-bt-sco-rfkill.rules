@@ -1,0 +1,6 @@
+# cp0 (doodad system/bluetooth): the chip loses its SCO routing only when
+# it re-initialises, and cp0-bt-sco never turns the radio on to set it. If the
+# user had Bluetooth off at boot, the routing waits for this: Bluetooth unblocked
+# (Settings > bluetooth on), then bluetoothd powers the adapter and the unit sets
+# it. Restart, because the oneshot stays "active" after its boot run.
+ACTION=="change", SUBSYSTEM=="rfkill", ATTR{type}=="bluetooth", ATTR{state}=="1", ATTR{name}=="hci[0-9]*", RUN+="/usr/bin/systemctl --no-block restart cp0-bt-sco@$attr{name}.service"

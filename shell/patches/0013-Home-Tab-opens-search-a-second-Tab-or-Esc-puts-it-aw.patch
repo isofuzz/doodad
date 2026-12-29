@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:00:03 -0800
+Subject: [PATCH] Home: Tab opens search, a second Tab or Esc puts it away
+
+Spotlight-style: tap Tab on home, type, Enter opens the match. The switcher
+stays on 4 and Fn+Tab; a held Tab still locks. The keys card says so.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-shell/src/keys_card.rs |  4 ++--
+ crates/gh0st-shell/src/run.rs       | 15 ++++++++++-----
+ crates/gh0st/tests/bar_sim.rs       | 25 +++++++++++++++++++++++++
+ 3 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/crates/gh0st-shell/src/keys_card.rs b/crates/gh0st-shell/src/keys_card.rs
+index ba49624..3c6baea 100644
+--- a/crates/gh0st-shell/src/keys_card.rs
++++ b/crates/gh0st-shell/src/keys_card.rs
+@@ -16,8 +16,8 @@ const fn h(key: &'static str, label: &'static str) -> Hint<'static> {
+ pub const ROWS: [[Hint<'static>; 2]; 5] = [
+     [h("Enter", "open"), h("m", "move")],
+     [h("1-9", "nth item"), h("r", "rename")],
+-    [h("Tab", "apps"), h("o", "folder")],
+-    [h("g", "find"), h("s", "status")],
++    [h("Tab", "find"), h("o", "folder")],
++    [h("4", "apps"), h("s", "status")],
+     [h("0", "menu"), h("Esc", "hold: power")],
+ ];
+ 
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index e9b86e5..06aaeb1 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -4543,14 +4543,19 @@ impl Shell {
+         if k.is(code::TAB) && self.home_menu.is_none() {
+             match k.state {
+                 State::Press => self.tab_down = Some(now),
+-                // A tap opens the task manager from home and closes it
+-                // again. A hold locks the screen instead (see tick).
++                // A tap on home opens search, as Spotlight would, and a
++                // second tap puts it away. Over the switcher it closes it.
++                // A hold locks the screen instead (see tick). The switcher
++                // itself is 4 or Fn+Tab.
+                 State::Release if self.tab_down.take().is_some() => match self.screen {
+                     Screen::Switcher => self.switcher_back(),
++                    Screen::Home if self.home.mode() == Mode::Search => {
++                        self.home.cancel_search();
++                        self.dirty = true;
++                    }
+                     Screen::Home => {
+-                        // Opened from home, the switcher starts on Home: what is in front.
+-                        let at = 0;
+-                        self.open_switcher(Back::Home, at);
++                        self.home.start_search();
++                        self.dirty = true;
+                     }
+                     _ => {}
+                 },
+diff --git a/crates/gh0st/tests/bar_sim.rs b/crates/gh0st/tests/bar_sim.rs
+index fb5d61d..dc53553 100644
+--- a/crates/gh0st/tests/bar_sim.rs
++++ b/crates/gh0st/tests/bar_sim.rs
+@@ -1192,3 +1192,28 @@ fn a_declared_keyboard_is_asked_before_the_first_open_and_the_answer_kept() {
+     let (log, _) = s.run(OPEN);
+     assert!(log.contains("pad argv"), "{log}");
+ }
++
++#[test]
++fn tab_on_home_finds_an_app_and_enter_opens_it() {
++    let wait = || vec!["wait 20000".to_string()];
++    let s = Sim::new("tab-find");
++    s.app("rec", "Voice", "", "", &wait());
++    s.app("cam", "Camera", "", "", &wait());
++    s.app("map", "Maps", "", "", &wait());
++    let (log, shell) = s.run("wait 800\ntab\nwait 300\nm\na\np\nwait 300\nenter\nwait 1200\n");
++    assert!(log.contains("map argv"), "{log}\n{shell}");
++    assert!(
++        !log.contains("rec argv") && !log.contains("cam argv"),
++        "{log}"
++    );
++    // Esc, or Tab a second time, puts search away and opens nothing.
++    for (name, out) in [("tab-find-esc", "esc"), ("tab-find-tab", "tab")] {
++        let s = Sim::new(name);
++        s.app("cam", "Camera", "", "", &wait());
++        let (log, shell) = s.run(&format!(
++            "wait 800\ntab\nwait 300\nc\na\nwait 200\n{out}\nwait 600\n"
++        ));
++        assert!(!log.contains("argv"), "{name}: {log}");
++        assert!(!shell.contains("switcher"), "{name}: {shell}");
++    }
++}
+-- 
+2.56.1
+

@@ -1,0 +1,45 @@
+#!/bin/bash
+# cp0-healthlog: one line every 5 s of what a hang leaves no trace of otherwise.
+#   /var/log/cp0-healthlog.log   memory, zram, PSI, load, temperature, SSH count
+#
+#   12:00:05 avail=231M swap=12/4302M psi[mem s=0.0 f=0.0 io f=0.3 cpu s=4.1] load=0.71/0.40/0.20 run=1/183 temp=48.2C ssh=1
+#
+# SD-friendly: fsync every 6th line (30 s) when calm, every line when the device
+# is under memory or I/O pressure, so the last seconds before a hang survive a
+# hard reset (ext4 here is commit=60). Under pressure it also logs the top 5
+# processes by RSS, which is the line that names the culprit.
+# Pure bash builtins in the calm path: no forks except the `sleep`.
+L=/var/log/cp0-healthlog.log
+n=0
+echo "=== boot $(cut -c1-8 /proc/sys/kernel/random/boot_id) $(date -Is)" >> "$L"; sync "$L"
+while true; do
+  [ "$(stat -c%s "$L" 2>/dev/null || echo 0)" -gt 2000000 ] && mv -f "$L" "$L.1"
+  while read -r k v _; do
+    case $k in
+      MemAvailable:) ma=$((v/1024));;
+      SwapTotal:) st=$((v/1024));;
+      SwapFree:) sf=$((v/1024));;
+    esac
+  done < /proc/meminfo
+  read -r _ ms _ _ < /proc/pressure/memory; ms=${ms#avg10=}
+  { read -r _; read -r _ mf _; } < /proc/pressure/memory; mf=${mf#avg10=}
+  { read -r _; read -r _ iof _; } < /proc/pressure/io; iof=${iof#avg10=}
+  read -r _ cs _ < /proc/pressure/cpu; cs=${cs#avg10=}
+  read -r l1 l5 l15 rt _ < /proc/loadavg
+  read -r t < /sys/class/thermal/thermal_zone0/temp; t="$((t/1000)).$(((t%1000)/100))"
+  ssh=0; for c in /proc/[0-9]*/comm; do read -r x < "$c" 2>/dev/null && [ "$x" = sshd-session ] && ssh=$((ssh+1)); done
+  line="$(printf '%(%H:%M:%S)T' -1) avail=${ma}M swap=$((st-sf))/${st}M psi[mem s=$ms f=$mf io f=$iof cpu s=$cs] load=$l1/$l5/$l15 run=$rt temp=${t}C ssh=$ssh"
+  hot=0
+  [ "$ma" -lt 64 ] && hot=1
+  [ "${mf%%.*}" -ge 5 ] && hot=1
+  [ "${iof%%.*}" -ge 20 ] && hot=1
+  [ "$st" -gt 0 ] && [ $(( (st-sf)*100/st )) -ge 75 ] && hot=1
+  if [ $hot = 1 ]; then
+    top=$(ps -eo rss=,comm= --sort=-rss 2>/dev/null | head -5 | awk '{printf "%s:%dM ", $2, $1/1024}')
+    echo "$line HOT top=[${top% }]" >> "$L"; sync "$L"
+  else
+    echo "$line" >> "$L"
+    n=$(( (n+1) % 6 )); [ $n = 0 ] && sync "$L"
+  fi
+  sleep 5
+done

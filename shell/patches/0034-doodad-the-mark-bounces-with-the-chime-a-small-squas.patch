@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:05:50 -0800
+Subject: [PATCH] doodad: the mark bounces with the chime, a small squash and
+ stretch per note
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-shell/src/splash.rs | 187 ++++++++++++++++++++++++++++++-
+ crates/gh0st/src/boot.rs         |  53 +++++++--
+ 2 files changed, 228 insertions(+), 12 deletions(-)
+
+diff --git a/crates/gh0st-shell/src/splash.rs b/crates/gh0st-shell/src/splash.rs
+index a7a22fa..83fd065 100644
+--- a/crates/gh0st-shell/src/splash.rs
++++ b/crates/gh0st-shell/src/splash.rs
+@@ -3,7 +3,9 @@
+ //! bye screens share it, so the device starts and stops in one place.
+ //!
+ //! On boot the mark's own little screen wakes: dark at first, it lights up
+-//! with the chime and fades into a blinking cursor ([`light`]).
++//! with the chime and fades into a blinking cursor ([`light`]), and the mark
++//! gives a small squash-and-stretch bounce on each of the chime's notes
++//! ([`wake`]).
+ 
+ use gh0st_ui::Canvas;
+ use gh0st_ui::font::Font;
+@@ -44,6 +46,22 @@ pub const BLINK_MS: u64 = 530;
+ const CURSOR_W: i32 = 2;
+ const CURSOR_IN: i32 = 2;
+ 
++/// The bounce: one springy squash-then-stretch per note of the chime, at
++/// its start and at its accent. Each is (ms from the first note, how far:
++/// 0.06 is 6% taller and 4% narrower at the stretch).
++const BOUNCES: [(i64, f32); 2] = [(0, 0.035), (gh0st_core::sound::BOOT_ACCENT_MS as i64, 0.06)];
++/// The spring's period and how fast it settles (ms to 1/e).
++const SPRING_MS: f32 = 190.0;
++const SETTLE_MS: f32 = 110.0;
++/// Narrower as it stretches, wider as it squashes, by this share of it.
++const KEEP_VOLUME: f32 = 0.7;
++/// Px it lifts off at a full stretch of 1.0 (so about 2 px at 0.06).
++const LIFT_PX: f32 = 30.0;
++/// After this long from the first note it rests.
++const BOUNCE_END_MS: i64 = 750;
++/// While it bounces, frames come this often.
++pub const BOUNCE_FRAME_MS: u64 = 20;
++
+ /// The boot's colours whatever the palette: the firmware draws the first
+ /// frame before any config is read, so it can't follow one.
+ pub fn theme() -> Theme {
+@@ -115,6 +133,109 @@ pub fn screen(c: &Canvas, t: &Theme) -> Rect {
+     Rect::new(x + l + 1, y + u + 1, r - l - 1, d - u - 1)
+ }
+ 
++/// The mark's squash (below 0) or stretch (above 0), `ms` from the chime's
++/// accent; 0 at rest. The first note is `BOOT_ACCENT_MS` before it.
++pub fn bounce(ms: i64) -> f32 {
++    let t = ms + gh0st_core::sound::BOOT_ACCENT_MS as i64;
++    if !(0..BOUNCE_END_MS).contains(&t) {
++        return 0.0;
++    }
++    let v: f32 = BOUNCES
++        .iter()
++        .filter(|(at, _)| t >= *at)
++        .map(|&(at, a)| {
++            let dt = (t - at) as f32;
++            -a * (-dt / SETTLE_MS).exp() * (std::f32::consts::TAU * dt / SPRING_MS).sin()
++        })
++        .sum();
++    // Steps of a thousandth, so a frame that wouldn't move a pixel isn't sent.
++    (v * 1000.0).round() / 1000.0
++}
++
++/// Whether the mark is bouncing, or about to, `ms` from the chime's accent.
++pub fn bouncing(ms: i64) -> bool {
++    let t = ms + gh0st_core::sound::BOOT_ACCENT_MS as i64;
++    (-(BOUNCE_FRAME_MS as i64)..BOUNCE_END_MS).contains(&t)
++}
++
++/// What the mark's bounce can touch on the boot splash: its box, with room
++/// to stretch up and squash out, down to its base (it stands on that, so
++/// the name under it is never touched).
++pub fn mark_area(c: &Canvas, t: &Theme) -> Rect {
++    let s = IconSize::Splash as i32;
++    let (_, bottom) = icon::icon(LOGO, IconSize::Splash).map_or((0, s), |m| m.ink_rows());
++    let (y, _) = mark_place(c.height(), boot_below(t));
++    let (side, top) = (6, 10);
++    Rect::new(
++        (c.width() - s) / 2 - side,
++        y - top,
++        s + 2 * side,
++        bottom + top,
++    )
++}
++
++/// Draws the mark and its screen in `mark_area`: lit as [`light`] draws it
++/// `lit` ms after it lit (None: dark), squashed or stretched by `bounce` on
++/// its base. At rest it is the same, pixel for pixel, as [`draw`] then
++/// [`light`].
++pub fn wake(c: &mut Canvas, t: &Theme, screen: Rect, lit: Option<u64>, bounce: f32) {
++    let Some(m) = icon::icon(LOGO, IconSize::Splash) else {
++        return;
++    };
++    let s = m.size;
++    let (_, bottom) = m.ink_rows();
++    let (bx, by) = ((c.width() - s) / 2, mark_place(c.height(), boot_below(t)).0);
++    // How much of the ink each pixel of the box has: the mark, then its screen.
++    let mut cover: Vec<u8> = (0..s * s).map(|i| m.alpha(i % s, i / s)).collect();
++    let (glow, cursor) = screen_state(lit);
++    let mut paint = |r: Rect, a: u8| {
++        for y in r.y..r.bottom() {
++            for x in r.x..r.right() {
++                let (u, v) = (x - bx, y - by);
++                if (0..s).contains(&u) && (0..s).contains(&v) {
++                    let px = &mut cover[(v * s + u) as usize];
++                    *px = (*px).max(a);
++                }
++            }
++        }
++    };
++    paint(screen, glow);
++    if cursor {
++        let h = screen.h - 2 * CURSOR_IN;
++        paint(
++            Rect::new(screen.x + CURSOR_IN, screen.y + CURSOR_IN, CURSOR_W, h),
++            255,
++        );
++    }
++    let at = |u: i32, v: i32| -> f32 {
++        if (0..s).contains(&u) && (0..s).contains(&v) {
++            cover[(v * s + u) as usize] as f32
++        } else {
++            0.0
++        }
++    };
++    let (sy, sx) = (1.0 + bounce, 1.0 - KEEP_VOLUME * bounce);
++    let lift = LIFT_PX * bounce.max(0.0);
++    let (ax, ay) = (s as f32 / 2.0, bottom as f32);
++    let area = mark_area(c, t);
++    for y in area.y..area.bottom() {
++        for x in area.x..area.right() {
++            // Back from the screen to the box: the base stays put.
++            let u = ax + ((x - bx) as f32 + 0.5 - ax) / sx - 0.5;
++            let v = ay + ((y - by) as f32 + 0.5 - ay + lift) / sy - 0.5;
++            let (u0, v0) = (u.floor(), v.floor());
++            let (fu, fv) = (u - u0, v - v0);
++            let (u0, v0) = (u0 as i32, v0 as i32);
++            let a = at(u0, v0) * (1.0 - fu) * (1.0 - fv)
++                + at(u0 + 1, v0) * fu * (1.0 - fv)
++                + at(u0, v0 + 1) * (1.0 - fu) * fv
++                + at(u0 + 1, v0 + 1) * fu * fv;
++            let a = (a + 0.5).min(255.0) as u8;
++            c.set(x, y, gh0st_ui::color::blend(t.c.bg, t.c.fg, a));
++        }
++    }
++}
++
+ /// How the mark's screen looks `since` ms after it lit, None while dark:
+ /// the glow's level (0 to 255) and whether the cursor shows.
+ pub fn screen_state(since: Option<u64>) -> (u8, bool) {
+@@ -253,6 +374,70 @@ mod tests {
+         assert_eq!(b.get(s.right() - 1, s.y), t.c.fg, "lit full at first");
+     }
+ 
++    #[test]
++    fn at_rest_the_wake_is_the_first_frame_and_its_light() {
++        let t = theme();
++        for lit in [None, Some(0), Some(250), Some(2 * BLINK_MS)] {
++            let mut a = Canvas::new(t.m.width, t.m.height);
++            draw(&mut a, &t, Some(0));
++            let s = screen(&a, &t);
++            light(&mut a, &t, s, lit);
++            let mut b = Canvas::new(t.m.width, t.m.height);
++            draw(&mut b, &t, Some(0));
++            wake(&mut b, &t, s, lit, 0.0);
++            assert!(
++                a.pixels() == b.pixels(),
++                "at rest it draws the same ({lit:?})"
++            );
++        }
++    }
++
++    #[test]
++    fn the_bounce_stays_in_its_area_and_keeps_its_base() {
++        let t = theme();
++        let mut a = Canvas::new(t.m.width, t.m.height);
++        draw(&mut a, &t, Some(0));
++        let s = screen(&a, &t);
++        let area = mark_area(&a, &t);
++        for b in [-0.08, 0.08] {
++            let mut c = Canvas::new(t.m.width, t.m.height);
++            draw(&mut c, &t, Some(0));
++            wake(&mut c, &t, s, None, b);
++            let mut moved = 0;
++            for y in 0..t.m.height {
++                for x in 0..t.m.width {
++                    if a.get(x, y) != c.get(x, y) {
++                        assert!(area.contains(x, y), "{x},{y} outside the area at {b}");
++                        moved += 1;
++                    }
++                }
++            }
++            assert!(moved > 50, "it moved at {b}: {moved}");
++            // Squashed, it stands on its base; stretched, it lifts off it.
++            let base = area.bottom() - 1;
++            let mid = t.m.width / 2;
++            if b < 0.0 {
++                assert_eq!(c.get(mid, base), a.get(mid, base));
++            } else {
++                assert_eq!(c.get(mid, base), t.c.bg, "lifted at {b}");
++            }
++        }
++    }
++
++    #[test]
++    fn it_bounces_on_each_note_then_rests() {
++        let accent = gh0st_core::sound::BOOT_ACCENT_MS as i64;
++        assert_eq!(bounce(-accent - 1), 0.0, "still before the first note");
++        assert!(
++            bounce(-accent + 40) < 0.0,
++            "it squashes as the first note lands"
++        );
++        assert!(bounce(40) < 0.0, "and again at the accent");
++        let peak = (0..400).map(|ms| bounce(ms).abs()).fold(0.0, f32::max);
++        assert!(peak > 0.03 && peak < 0.08, "subtle: {peak}");
++        assert_eq!(bounce(BOUNCE_END_MS - accent), 0.0, "then it rests");
++    }
++
+     #[test]
+     fn the_glow_fades_and_the_cursor_blinks() {
+         assert_eq!(screen_state(None), (0, false));
+diff --git a/crates/gh0st/src/boot.rs b/crates/gh0st/src/boot.rs
+index ad2cd24..8a1b427 100644
+--- a/crates/gh0st/src/boot.rs
++++ b/crates/gh0st/src/boot.rs
+@@ -110,9 +110,11 @@ fn first_frame<P: Panel>(
+     Some(bar)
+ }
+ 
+-/// The mark's screen and when it lit (`rt::now_ms`), None while dark.
++/// The mark's screen, the area its bounce touches, and when it lit
++/// (`rt::now_ms`, the chime's accent), None while dark.
+ struct Screen<'a> {
+     rect: Rect,
++    area: Rect,
+     lit: &'a dyn Fn() -> Option<u64>,
+ }
+ 
+@@ -132,7 +134,7 @@ fn animate<P: Panel>(
+ ) -> Stop {
+     let end = start + timing.run;
+     let mut next = start + timing.frame;
+-    let mut shown = splash::screen_state(None);
++    let mut shown = (splash::screen_state(None), 0f32.to_bits());
+     loop {
+         match wait(next.min(end)) {
+             Wake::Signal => return Stop::Signal,
+@@ -150,11 +152,23 @@ fn animate<P: Panel>(
+         let ph = (!last).then(|| phase(now - start, timing.sweep));
+         splash::progress(c, t, bar, ph);
+         p.flush(c, bar);
+-        let since = (screen.lit)().filter(|&at| now >= at).map(|at| now - at);
+-        if splash::screen_state(since) != shown {
+-            shown = splash::screen_state(since);
+-            splash::light(c, t, screen.rect, since);
+-            p.flush(c, screen.rect);
++        let lit = (screen.lit)();
++        let since = lit.filter(|&at| now >= at).map(|at| now - at);
++        let from_accent = lit.map(|at| now as i64 - at as i64);
++        let b = from_accent.map_or(0.0, splash::bounce);
++        let state = (splash::screen_state(since), b.to_bits());
++        if state != shown {
++            // The whole mark while it bounces and once more as it rests;
++            // otherwise only its screen.
++            let whole = b != 0.0 || f32::from_bits(shown.1) != 0.0;
++            shown = state;
++            if whole {
++                splash::wake(c, t, screen.rect, since, b);
++                p.flush(c, screen.area);
++            } else {
++                splash::light(c, t, screen.rect, since);
++                p.flush(c, screen.rect);
++            }
+         }
+         p.present();
+         p.share();
+@@ -163,6 +177,9 @@ fn animate<P: Panel>(
+         }
+         // A late wake skips frames rather than racing to catch up.
+         next = now - (now - start) % timing.frame + timing.frame;
++        if from_accent.is_some_and(splash::bouncing) {
++            next = next.min(now + splash::BOUNCE_FRAME_MS);
++        }
+     }
+ }
+ 
+@@ -382,6 +399,7 @@ mod linux {
+         };
+         let screen = Screen {
+             rect: splash::screen(&c, &t),
++            area: splash::mark_area(&c, &t),
+             lit: &lit_at,
+         };
+         let opened_fd = opened.as_ref().ok().map(|i| i.fd.as_raw_fd());
+@@ -623,6 +641,7 @@ mod tests {
+     fn dark() -> Screen<'static> {
+         Screen {
+             rect: Rect::new(0, 0, 0, 0),
++            area: Rect::new(0, 0, 0, 0),
+             lit: &never,
+         }
+     }
+@@ -633,29 +652,41 @@ mod tests {
+         let mut p = Fake::new(None);
+         let bar = first_frame(&mut p, &mut c, &t, || {}).unwrap();
+         let start = rt::now_ms();
+-        let lit_at = move || Some(start);
++        // Lit a note after the start, so both bounces play out.
++        let accent = start + gh0st_core::sound::BOOT_ACCENT_MS as u64;
++        let lit_at = move || Some(accent);
+         let screen = Screen {
+             rect: splash::screen(&c, &t),
++            area: splash::mark_area(&c, &t),
+             lit: &lit_at,
+         };
+         // Past the glow, into the cursor's blinks.
+         let timing = Timing {
+             frame: 20,
+             sweep: 200,
+-            run: splash::GLOW_MS + 300,
++            run: gh0st_core::sound::BOOT_ACCENT_MS as u64 + splash::GLOW_MS + 300,
+         };
+         animate(&mut p, &mut c, &t, bar, &screen, start, timing, |d| {
+             while rt::now_ms() < d {}
+             Wake::Tick
+         });
++        let bounced = p
++            .events()
++            .iter()
++            .filter(|e| **e == Ev::Bar(screen.area))
++            .count();
++        assert!(bounced >= 10, "the mark bounced: {bounced}");
+         let sent = p
+             .events()
+             .iter()
+             .filter(|e| **e == Ev::Bar(screen.rect))
+             .count();
+-        assert!(sent >= 2, "it lit and faded: {sent}");
++        assert!(sent >= 2, "then only its screen, as it fades: {sent}");
+         let frames = p.events().iter().filter(|e| **e == Ev::Bar(bar)).count();
+-        assert!(sent < frames, "not every frame: {sent} of {frames}");
++        assert!(
++            sent + bounced < frames,
++            "not every frame: {sent} + {bounced} of {frames}"
++        );
+     }
+ 
+     fn setup() -> (Theme, Canvas) {
+-- 
+2.56.1
+

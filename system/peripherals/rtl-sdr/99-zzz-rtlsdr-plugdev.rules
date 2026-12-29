@@ -1,0 +1,15 @@
+# RTL-SDR dongle permissions for the CardputerZero.
+#
+# WHY THIS EXISTS: librtlsdr ships 60-librtlsdr0.rules which grants the dongle to
+# the `plugdev` group (the login user is in plugdev). But this device also has kismet's
+# 99-kismet-sdr-*.rules, which run LATER (higher number) and reassign the device
+# node to GROUP="kismet" -- which the login user is NOT in. Result: `usb_open error -3`
+# (permission denied) for rtl_test / rtl_fm as the normal user.
+#
+# This file is named 99-zzz-* so it sorts AFTER the kismet rules and wins, handing
+# the dongle back to plugdev. No re-login or replug needed after install (udev
+# reapplies it to the already-connected device on `udevadm trigger`).
+#
+# Install: see system/sdr/README.md
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="2838", MODE="0660", GROUP="plugdev"
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="2832", MODE="0660", GROUP="plugdev"

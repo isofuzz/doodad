@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:10:24 -0800
+Subject: [PATCH] doodad: a little device with antennas marks the home slot
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ assets/icons/doodad.svg        | 2 ++
+ crates/gh0st-ui/src/widgets.rs | 4 ++--
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+ create mode 100644 assets/icons/doodad.svg
+
+diff --git a/assets/icons/doodad.svg b/assets/icons/doodad.svg
+new file mode 100644
+index 0000000..21772e1
+--- /dev/null
++++ b/assets/icons/doodad.svg
+@@ -0,0 +1,2 @@
++<!-- doodad: the home slot's mark. A little device, a screen in it, two antennas. Ours (MIT, as the repo). -->
++<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="14" rx="1"/><rect x="8" y="12" width="8" height="6"/><path d="M8 8V2"/><path d="M16 8V4"/></svg>
+diff --git a/crates/gh0st-ui/src/widgets.rs b/crates/gh0st-ui/src/widgets.rs
+index 36d7128..a21244c 100644
+--- a/crates/gh0st-ui/src/widgets.rs
++++ b/crates/gh0st-ui/src/widgets.rs
+@@ -94,14 +94,14 @@ pub const LOGO: &str = "gh0st-components";
+ 
+ /// What the top bar's first slot shows when the screen names no icon of
+ /// its own (home, the lock, an app without one). It is the home slot too:
+-/// a press goes home. doodad has no logo, so not Gh0st's mark.
++/// a press goes home. doodad's mark: a little device with antennas.
+ pub enum HomeMark {
+     None,
+     Icon(&'static str),
+     Text(&'static str),
+ }
+ 
+-pub const HOME_MARK: HomeMark = HomeMark::Icon("house");
++pub const HOME_MARK: HomeMark = HomeMark::Icon("doodad");
+ 
+ /// Body area between the two bars.
+ pub fn body(t: &Theme) -> Rect {
+-- 
+2.56.1
+

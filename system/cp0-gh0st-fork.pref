@@ -1,0 +1,9 @@
+Explanation: cp0-look: keep the doodad build of the shell (shell/ in the doodad repo).
+Explanation: An installed +doodad version outranks any gh0st in the Gh0st repo,
+Explanation: whatever its version, for apt and for gh0st's update engine alike
+Explanation: (the engine's -o Dir::Etc::Preferences leaves preferences.d in).
+Explanation: Belt and braces with apt-mark hold. Back to stock: remove this
+Explanation: file and apt-mark unhold gh0st gh0st-term gh0st-media.
+Package: gh0st gh0st-term gh0st-media
+Pin: version /\+doodad/
+Pin-Priority: 1001

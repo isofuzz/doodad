@@ -1,0 +1,377 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:22:28 -0800
+Subject: [PATCH] Text home (0001-text-home.patch)
+
+---
+ crates/gh0st-core/src/apps.rs          |  18 +++-
+ crates/gh0st-shell/examples/mockups.rs |   1 +
+ crates/gh0st-shell/src/home.rs         | 140 +++++++++++++++++++++----
+ 3 files changed, 134 insertions(+), 25 deletions(-)
+
+diff --git a/crates/gh0st-core/src/apps.rs b/crates/gh0st-core/src/apps.rs
+index 1a44cbd..91c7555 100644
+--- a/crates/gh0st-core/src/apps.rs
++++ b/crates/gh0st-core/src/apps.rs
+@@ -58,6 +58,10 @@ pub enum IconRef {
+ pub enum Layout {
+     #[default]
+     Grid,
++    /// The same grid of apps, but each cell is just its name in plain text,
++    /// no icon badge, and home drops the bottom action bar: the bare,
++    /// text-first home (isofluff).
++    Text,
+     List,
+     /// One row, as stock's slider: the selected app large in the middle.
+     Row,
+@@ -74,6 +78,7 @@ impl Layout {
+     pub fn from_config(s: &str) -> Option<Layout> {
+         match s {
+             "grid" => Some(Layout::Grid),
++            "text" => Some(Layout::Text),
+             "list" => Some(Layout::List),
+             "row" => Some(Layout::Row),
+             _ => None,
+@@ -83,6 +88,7 @@ impl Layout {
+     pub fn config_name(self) -> &'static str {
+         match self {
+             Layout::Grid => "grid",
++            Layout::Text => "text",
+             Layout::List => "list",
+             Layout::Row => "row",
+         }
+@@ -91,14 +97,15 @@ impl Layout {
+     pub fn label(self) -> &'static str {
+         match self {
+             Layout::Grid => "Grid",
++            Layout::Text => "Text",
+             Layout::List => "List",
+             Layout::Row => "Row",
+         }
+     }
+ 
+-    /// The next layout (`d` 1) or the one before (-1): Grid, List, Row.
++    /// The next layout (`d` 1) or the one before (-1): Grid, Text, List, Row.
+     pub fn step(self, d: i32) -> Layout {
+-        const ALL: [Layout; 3] = [Layout::Grid, Layout::List, Layout::Row];
++        const ALL: [Layout; 4] = [Layout::Grid, Layout::Text, Layout::List, Layout::Row];
+         let i = ALL.iter().position(|&l| l == self).unwrap_or(0) as i32;
+         ALL[(i + d).rem_euclid(ALL.len() as i32) as usize]
+     }
+@@ -622,11 +629,12 @@ mod tests {
+     use super::*;
+ 
+     #[test]
+-    fn layouts_step_through_all_three_and_round_trip() {
+-        assert_eq!(Layout::Grid.step(1), Layout::List);
++    fn layouts_step_through_all_four_and_round_trip() {
++        assert_eq!(Layout::Grid.step(1), Layout::Text);
++        assert_eq!(Layout::Text.step(1), Layout::List);
+         assert_eq!(Layout::Row.step(1), Layout::Grid);
+         assert_eq!(Layout::Grid.step(-1), Layout::Row);
+-        for l in [Layout::Grid, Layout::List, Layout::Row] {
++        for l in [Layout::Grid, Layout::Text, Layout::List, Layout::Row] {
+             assert_eq!(Layout::from_config(l.config_name()), Some(l));
+         }
+     }
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index 097051f..21ce244 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -565,6 +565,7 @@ fn scenes(palette: theme::Palette, stock: Option<&Path>, all: bool) -> Vec<(&'st
+         let t = Theme::sized(palette, w, h);
+         let mut scenes: Vec<(&str, Canvas)> = vec![
+             ("home-grid", home(&t, stock, Layout::Grid, None)),
++            ("home-text", home(&t, stock, Layout::Text, None)),
+             ("home-list", home(&t, stock, Layout::List, None)),
+             ("home-row", home(&t, stock, Layout::Row, None)),
+             ("home-folders", folders(&t, stock, Layout::Grid, false)),
+diff --git a/crates/gh0st-shell/src/home.rs b/crates/gh0st-shell/src/home.rs
+index 018f37b..b3f714f 100644
+--- a/crates/gh0st-shell/src/home.rs
++++ b/crates/gh0st-shell/src/home.rs
+@@ -153,6 +153,33 @@ pub fn draw_menu(c: &mut Canvas, t: &Theme, rows: &[MenuRow], sel: usize, top: u
+     widgets::action_bar(c, t, &chips(true, false));
+ }
+ 
++/// A text-home cell: just the app's name, lowercase, no icon badge. A folder
++/// gets a trailing `/`. The three columns align to the frame: the left one left,
++/// the middle centred, the right one right (`col` is the 0-based column). The
++/// selected name draws in `fg` with an underline under it; the rest in `soft`.
++/// Elides to the cell so a long name never spills.
++fn text_tile(c: &mut Canvas, t: &Theme, r: Rect, item: &AppItem, is_folder: bool, col: usize, selected: bool) {
++    let f = t.f.body;
++    let ink = if selected { t.c.fg } else { widgets::soft(t) };
++    let mut label = item.label.to_lowercase();
++    if is_folder {
++        label.push('/');
++    }
++    let inset = 2;
++    let max = r.w - 2 * inset;
++    let tw = f.measure(&label).min(max);
++    let x = match col {
++        0 => r.x + inset,                 // left column: left aligned
++        1 => r.x + (r.w - tw) / 2,        // middle column: centred
++        _ => r.x + r.w - inset - tw,      // right column: right aligned
++    };
++    let y = r.y + (r.h + f.cap()) / 2;
++    f.draw_elided(c, x, y, &label, max, ink);
++    if selected {
++        c.clear(Rect::new(x, y + 4, tw, 2), ink);
++    }
++}
++
+ /// Home's chips: Apps on 4 (home has no Esc to keep it for), Back there in
+ /// an open folder, Find in the middle on 6, the menu on 8, lit while it is
+ /// open.
+@@ -282,6 +309,13 @@ struct Geo {
+     tile_w: i32,
+     tile_h: i32,
+     gap: i32,
++    /// Text home: a bare 3-column grid of names, no icon badge. Left-aligned
++    /// from the margin, taller rows, drawn in the body font.
++    text_cols: usize,
++    text_rows: usize,
++    text_grid: Rect,
++    text_tile_w: i32,
++    text_tile_h: i32,
+     list: Rect,
+     list_rows: usize,
+     row_h: i32,
+@@ -302,6 +336,21 @@ impl Geo {
+         let tile_h = (area.h - (rows - 1) * t.m.gap) / rows;
+         // Spread the rounding left over by the division into the margin.
+         let x0 = area.x + (area.w - (cols * tile_w + (cols - 1) * t.m.gap)) / 2;
++        // Text home: a fixed 3x3 of names. It has no action/hint bar, so it
++        // takes the FULL height below the top bar (reclaiming the hint strip)
++        // with a grid_v breathing margin top and bottom. The rows then spread
++        // down the screen instead of leaving a gap under three short rows.
++        let tbody = widgets::body(t);
++        let (text_cols, text_rows) = (3usize, 3usize);
++        let tc = text_cols as i32;
++        let tr = text_rows as i32;
++        let text_x = tbody.x + t.m.margin;
++        let text_w = tbody.w - 2 * t.m.margin;
++        let text_y = tbody.y + t.m.grid_v;
++        let text_h = t.m.height - tbody.y - 2 * t.m.grid_v;
++        let text_grid = Rect::new(text_x, text_y, text_w, text_h);
++        let text_tile_w = (text_w - (tc - 1) * t.m.gap) / tc;
++        let text_tile_h = (text_h - (tr - 1) * t.m.gap) / tr;
+         let (list, list_rows) = widgets::rows_area(t, t.m.app_row_h);
+         // The centre card and its name, as one block in the middle of the
+         // body.
+@@ -314,6 +363,11 @@ impl Geo {
+             tile_w,
+             tile_h,
+             gap: t.m.gap,
++            text_cols,
++            text_rows,
++            text_grid,
++            text_tile_w,
++            text_tile_h,
+             list: Rect::new(list.x, list.y, list.w - t.m.scrollbar_w, list.h),
+             list_rows,
+             row_h: t.m.app_row_h,
+@@ -347,6 +401,17 @@ impl Geo {
+         )
+     }
+ 
++    /// The text home's cell `slot` in its 3-column grid.
++    fn text_tile(&self, slot: usize) -> Rect {
++        let (col, row) = ((slot % self.text_cols) as i32, (slot / self.text_cols) as i32);
++        Rect::new(
++            self.text_grid.x + col * (self.text_tile_w + self.gap),
++            self.text_grid.y + row * (self.text_tile_h + self.gap),
++            self.text_tile_w,
++            self.text_tile_h,
++        )
++    }
++
+     fn row(&self, slot: i32) -> Rect {
+         Rect::new(
+             self.list.x,
+@@ -557,6 +622,7 @@ impl Home {
+     pub fn pitch(&self) -> (i32, bool) {
+         match self.layout {
+             Layout::Grid => (self.geo.tile_h + self.geo.gap, false),
++            Layout::Text => (self.geo.text_tile_h + self.geo.gap, false),
+             Layout::List => (self.geo.row_h, false),
+             Layout::Row => (self.geo.row_pitch, true),
+         }
+@@ -579,7 +645,7 @@ impl Home {
+                 self.top = (top0 as i64 + steps as i64).clamp(0, last) as usize;
+                 self.selected = sel.clamp(self.top, (self.top + per - 1).min(n - 1));
+             }
+-            Layout::Grid => {
++            Layout::Grid | Layout::Text => {
+                 let last = (n - 1) / per;
+                 let page = (top0 / per) as i64 + steps as i64;
+                 self.top = page.clamp(0, last as i64) as usize * per;
+@@ -620,6 +686,9 @@ impl Home {
+             Layout::Grid => (0..self.per_screen())
+                 .find(|&s| self.geo.tile(s).contains(x, y))
+                 .and_then(on),
++            Layout::Text => (0..self.per_screen())
++                .find(|&s| self.geo.text_tile(s).contains(x, y))
++                .and_then(on),
+             Layout::List => (0..self.geo.list_rows)
+                 .find(|&s| self.geo.row(s as i32).contains(x, y))
+                 .and_then(on),
+@@ -735,7 +804,7 @@ impl Home {
+     /// Search: `d` results on, in their order, in every layout.
+     pub fn walk(&mut self, d: i32, now: u64) {
+         match self.layout {
+-            Layout::Grid => self.move_by(d, 0, now),
++            Layout::Grid | Layout::Text => self.move_by(d, 0, now),
+             Layout::List => self.move_by(0, d, now),
+             Layout::Row => self.move_row(d, now),
+         }
+@@ -751,6 +820,7 @@ impl Home {
+     fn per_screen(&self) -> usize {
+         match self.layout {
+             Layout::Grid => self.geo.cols * self.geo.rows,
++            Layout::Text => self.geo.text_cols * self.geo.text_rows,
+             Layout::List => self.geo.list_rows,
+             Layout::Row => 3,
+         }
+@@ -761,6 +831,7 @@ impl Home {
+     fn frame(&self, index: usize, top: usize) -> Rect {
+         match self.layout {
+             Layout::Grid => self.geo.tile(index.saturating_sub(top)),
++            Layout::Text => self.geo.text_tile(index.saturating_sub(top)),
+             Layout::List => self.geo.row(index as i32 - top as i32),
+             Layout::Row => self.geo.card(0),
+         }
+@@ -783,8 +854,12 @@ impl Home {
+         let last = n - 1;
+         let s = self.selected as i64;
+         let target = match self.layout {
+-            Layout::Grid => {
+-                let cols = self.geo.cols as i64;
++            Layout::Grid | Layout::Text => {
++                let cols = if self.layout == Layout::Text {
++                    self.geo.text_cols
++                } else {
++                    self.geo.cols
++                } as i64;
+                 let mut t = s + dx as i64;
+                 if dy > 0 {
+                     let next_row_start = (s / cols + 1) * cols;
+@@ -812,7 +887,7 @@ impl Home {
+         let motion = match self.layout {
+             _ if self.top == old_top => Motion::Glide { from },
+             Layout::Row => return,
+-            Layout::Grid => Motion::Page {
++            Layout::Grid | Layout::Text => Motion::Page {
+                 from_top: old_top,
+                 dir: if self.top > old_top { 1 } else { -1 },
+             },
+@@ -870,7 +945,7 @@ impl Home {
+     fn keep_visible(&mut self) {
+         let per = self.per_screen();
+         match self.layout {
+-            Layout::Grid => self.top = self.selected / per * per,
++            Layout::Grid | Layout::Text => self.top = self.selected / per * per,
+             Layout::List => {
+                 if self.selected < self.top {
+                     self.top = self.selected;
+@@ -999,7 +1074,7 @@ impl Home {
+             let slide = still.then_some(&self.marquee);
+             self.marquee.begin(now);
+             match self.layout {
+-                Layout::Grid => self.draw_grid(c, t, now),
++                Layout::Grid | Layout::Text => self.draw_grid(c, t, now),
+                 Layout::List => self.draw_list(c, t, now, slide),
+                 Layout::Row => self.draw_row(c, t, now, slide),
+             }
+@@ -1009,10 +1084,14 @@ impl Home {
+         match self.mode {
+             Mode::Search => widgets::search_bar(c, t, self.query.text(), self.query.caret()),
+             Mode::Nav => {
+-                widgets::action_bar(c, t, &chips(false, self.open.is_some()));
++                // Text home is bare: no bottom action bar (the user's "no
++                // strip" ask). Nav keys still work; the menu opens on 8.
++                if self.layout != Layout::Text {
++                    widgets::action_bar(c, t, &chips(false, self.open.is_some()));
++                }
+                 // Which page of the grid: a scrollbar in the right margin, as
+                 // lists have, now that the keycaps fill the bar.
+-                if let Layout::Grid = self.layout {
++                if matches!(self.layout, Layout::Grid | Layout::Text) {
+                     let per = self.per_screen();
+                     let (page, count) = (self.top / per, self.shown.len().div_ceil(per));
+                     widgets::scrollbar(c, t, self.geo.grid, page, 1, count);
+@@ -1039,17 +1118,31 @@ impl Home {
+     }
+ 
+     /// Draws one grid page starting at `top`, shifted `dx` pixels.
+-    fn grid_page(&self, c: &mut Canvas, t: &Theme, top: usize, dx: i32, frame: Option<Rect>) {
+-        let frame = frame.map(|f| Rect::new(f.x + dx, f.y, f.w, f.h));
++    fn grid_page(&self, c: &mut Canvas, t: &Theme, top: usize, dx: i32, dy: i32, frame: Option<Rect>) {
++        let frame = frame.map(|f| Rect::new(f.x + dx, f.y + dy, f.w, f.h));
++        // The text home underlines the selected name (in text_tile); every
++        // other layout boxes it with the selection frame.
+         if let Some(f) = frame {
+-            widgets::selection(c, t, f);
++            if self.layout != Layout::Text {
++                widgets::selection(c, t, f);
++            }
+         }
+         let per = self.per_screen();
+         for index in top..(top + per).min(self.shown.len()) {
+-            let r = self.geo.tile(index - top);
+-            let r = Rect::new(r.x + dx, r.y, r.w, r.h);
++            let base = if self.layout == Layout::Text {
++                self.geo.text_tile(index - top)
++            } else {
++                self.geo.tile(index - top)
++            };
++            let r = Rect::new(base.x + dx, base.y + dy, base.w, base.h);
+             let item = self.item(t, index, false);
+-            widgets::tile_content(c, t, r, &item, index == self.selected);
++            if self.layout == Layout::Text {
++                let is_folder = self.entries[self.shown[index]].is_folder;
++                let col = (index - top) % self.geo.text_cols;
++                text_tile(c, t, r, &item, is_folder, col, index == self.selected);
++            } else {
++                widgets::tile_content(c, t, r, &item, index == self.selected);
++            }
+         }
+     }
+ 
+@@ -1063,10 +1156,17 @@ impl Home {
+                 },
+             ) => {
+                 let p = a.progress(now);
+-                let dist = self.geo.grid.w + self.geo.gap;
++                // Pages scroll VERTICALLY: the next page comes up from below,
++                // the old one leaves upward (dir = +1 advancing, -1 going back).
++                let page_h = if self.layout == Layout::Text {
++                    self.geo.text_grid.h
++                } else {
++                    self.geo.grid.h
++                };
++                let dist = page_h + self.geo.gap;
+                 let shift = (dist as f32 * p).round() as i32;
+-                self.grid_page(c, t, from_top, -dir * shift, None);
+-                self.grid_page(c, t, self.top, dir * (dist - shift), Some(to));
++                self.grid_page(c, t, from_top, 0, -dir * shift, None);
++                self.grid_page(c, t, self.top, 0, dir * (dist - shift), Some(to));
+             }
+             Some(
+                 a @ Anim {
+@@ -1075,9 +1175,9 @@ impl Home {
+                 },
+             ) => {
+                 let f = lerp_rect(from, to, a.progress(now));
+-                self.grid_page(c, t, self.top, 0, Some(f));
++                self.grid_page(c, t, self.top, 0, 0, Some(f));
+             }
+-            _ => self.grid_page(c, t, self.top, self.level_dx(now), Some(to)),
++            _ => self.grid_page(c, t, self.top, self.level_dx(now), 0, Some(to)),
+         }
+     }
+ 
+-- 
+2.56.1
+

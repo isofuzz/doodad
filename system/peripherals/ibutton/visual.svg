@@ -1,0 +1,145 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="620" viewBox="0 0 960 620" font-family="Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="gTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eaf0f6"/><stop offset="1" stop-color="#c9d6e3"/>
+    </linearGradient>
+    <linearGradient id="gRight" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#9fb2c6"/><stop offset="1" stop-color="#7f93a8"/>
+    </linearGradient>
+    <linearGradient id="gLeft" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#b4c3d4"/><stop offset="1" stop-color="#93a5b8"/>
+    </linearGradient>
+    <radialGradient id="gCup" cx="0.4" cy="0.35" r="0.8">
+      <stop offset="0" stop-color="#f3e6d2"/><stop offset="0.6" stop-color="#cdb08a"/><stop offset="1" stop-color="#8a6b48"/>
+    </radialGradient>
+    <linearGradient id="gStud" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#cfd9e3"/><stop offset="1" stop-color="#8ea2b6"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .edge  { stroke:#2c3e50; stroke-width:2; fill:none; }
+    .lead  { stroke:#777; stroke-width:1.2; fill:none; }
+    .lbl   { font-size:15px; fill:#1a1a1a; font-weight:bold; }
+    .sub   { font-size:12px; fill:#555; }
+    .title { font-size:22px; fill:#111; font-weight:bold; }
+  </style>
+
+  <!-- background -->
+  <rect x="0" y="0" width="960" height="620" fill="#ffffff"/>
+  <rect x="0" y="0" width="960" height="52" fill="#f4f6f8"/>
+  <text x="24" y="34" class="title">iButton cloner dongle — product sketch</text>
+  <rect x="820" y="16" width="118" height="22" rx="4" fill="#fdebd0" stroke="#b9770e"/>
+  <text x="832" y="31" class="lbl" fill="#9c640c" font-size="13">SCAFFOLD · idea</text>
+
+  <!-- soft ground shadow -->
+  <ellipse cx="470" cy="430" rx="190" ry="34" fill="#000" opacity="0.07"/>
+
+  <!-- ================= isometric box ================= -->
+  <!-- LEGO studs hanging under the two visible bottom edges -->
+  <g stroke="#2c3e50" stroke-width="1.2">
+    <!-- D->C edge studs -->
+    <g>
+      <ellipse cx="373.7" cy="349.5" rx="9" ry="4.5" fill="url(#gStud)"/>
+      <path d="M364.7 327.5 V349.5 M382.7 327.5 V349.5" fill="none"/>
+      <ellipse cx="373.7" cy="327.5" rx="9" ry="4.5" fill="#b9c7d6"/>
+    </g>
+    <g>
+      <ellipse cx="412.6" cy="372" rx="9" ry="4.5" fill="url(#gStud)"/>
+      <path d="M403.6 350 V372 M421.6 350 V372" fill="none"/>
+      <ellipse cx="412.6" cy="350" rx="9" ry="4.5" fill="#b9c7d6"/>
+    </g>
+    <g>
+      <ellipse cx="451.6" cy="394.5" rx="9" ry="4.5" fill="url(#gStud)"/>
+      <path d="M442.6 372.5 V394.5 M460.6 372.5 V394.5" fill="none"/>
+      <ellipse cx="451.6" cy="372.5" rx="9" ry="4.5" fill="#b9c7d6"/>
+    </g>
+    <!-- C->B edge studs -->
+    <g>
+      <ellipse cx="514.4" cy="403.3" rx="9" ry="4.5" fill="url(#gStud)"/>
+      <path d="M505.4 381.3 V403.3 M523.4 381.3 V403.3" fill="none"/>
+      <ellipse cx="514.4" cy="381.3" rx="9" ry="4.5" fill="#b9c7d6"/>
+    </g>
+    <g>
+      <ellipse cx="538.3" cy="389.5" rx="9" ry="4.5" fill="url(#gStud)"/>
+      <path d="M529.3 367.5 V389.5 M547.3 367.5 V389.5" fill="none"/>
+      <ellipse cx="538.3" cy="367.5" rx="9" ry="4.5" fill="#b9c7d6"/>
+    </g>
+  </g>
+
+  <!-- box faces: left (y face), right (x face), top -->
+  <polygon class="edge" points="334.7,305 490.6,395 490.6,325 334.7,235" fill="url(#gLeft)"/>
+  <polygon class="edge" points="585.9,340 490.6,395 490.6,325 585.9,270" fill="url(#gRight)"/>
+  <polygon class="edge" points="430,180 585.9,270 490.6,325 334.7,235" fill="url(#gTop)"/>
+
+  <!-- USB port on the right face -->
+  <polygon points="548,312 572,326 572,340 548,326" fill="#2b2b2b" stroke="#111" stroke-width="1"/>
+  <text x="560" y="300" class="sub" text-anchor="middle">USB</text>
+
+  <!-- ================= DS9092L probe on top ================= -->
+  <!-- short barrel from top face up to the cup -->
+  <ellipse cx="460" cy="236" rx="34" ry="18" fill="#7f93a8" stroke="#2c3e50" stroke-width="1.5"/>
+  <path d="M426 236 V214 M494 236 V214" stroke="#2c3e50" stroke-width="1.5" fill="none"/>
+  <ellipse cx="460" cy="214" rx="34" ry="18" fill="#9fb2c6" stroke="#2c3e50" stroke-width="1.5"/>
+  <!-- the sprung contact cup -->
+  <ellipse cx="460" cy="212" rx="30" ry="15.5" fill="url(#gCup)" stroke="#5c4327" stroke-width="2"/>
+  <ellipse cx="460" cy="211" rx="14" ry="7.2" fill="#b89a73" stroke="#5c4327" stroke-width="1.5"/>
+  <!-- green LED dot on the probe -->
+  <circle cx="492" cy="206" r="5" fill="#2ecc71" stroke="#145a32" stroke-width="1"/>
+
+  <!-- ================= USB cable to a little Cardputer ================= -->
+  <path d="M572 333 C 640 350, 690 360, 720 352" stroke="#333" stroke-width="4" fill="none"/>
+  <!-- Cardputer outline -->
+  <g>
+    <rect x="718" y="300" width="150" height="112" rx="10" fill="#2f3640" stroke="#111" stroke-width="2"/>
+    <rect x="730" y="310" width="126" height="44" rx="3" fill="#0b3d2e" stroke="#111"/>
+    <text x="793" y="337" text-anchor="middle" fill="#7CFC9B" font-size="12">button</text>
+    <!-- keyboard grid -->
+    <g fill="#4b5563" stroke="#1f2937" stroke-width="0.6">
+      <rect x="730" y="362" width="12" height="9" rx="1.5"/><rect x="746" y="362" width="12" height="9" rx="1.5"/>
+      <rect x="762" y="362" width="12" height="9" rx="1.5"/><rect x="778" y="362" width="12" height="9" rx="1.5"/>
+      <rect x="794" y="362" width="12" height="9" rx="1.5"/><rect x="810" y="362" width="12" height="9" rx="1.5"/>
+      <rect x="826" y="362" width="12" height="9" rx="1.5"/><rect x="842" y="362" width="12" height="9" rx="1.5"/>
+      <rect x="730" y="375" width="12" height="9" rx="1.5"/><rect x="746" y="375" width="12" height="9" rx="1.5"/>
+      <rect x="762" y="375" width="12" height="9" rx="1.5"/><rect x="778" y="375" width="12" height="9" rx="1.5"/>
+      <rect x="794" y="375" width="12" height="9" rx="1.5"/><rect x="810" y="375" width="12" height="9" rx="1.5"/>
+      <rect x="826" y="375" width="12" height="9" rx="1.5"/><rect x="842" y="375" width="12" height="9" rx="1.5"/>
+      <rect x="730" y="388" width="12" height="9" rx="1.5"/><rect x="746" y="388" width="12" height="9" rx="1.5"/>
+      <rect x="762" y="388" width="12" height="9" rx="1.5"/><rect x="778" y="388" width="12" height="9" rx="1.5"/>
+      <rect x="794" y="388" width="12" height="9" rx="1.5"/><rect x="810" y="388" width="12" height="9" rx="1.5"/>
+      <rect x="826" y="388" width="12" height="9" rx="1.5"/><rect x="842" y="388" width="12" height="9" rx="1.5"/>
+    </g>
+    <text x="793" y="296" text-anchor="middle" class="sub">CardputerZero</text>
+  </g>
+
+  <!-- ================= labels with leaders ================= -->
+  <!-- probe -->
+  <path class="lead" d="M505 206 H640"/>
+  <circle cx="505" cy="206" r="2.5" fill="#777"/>
+  <text x="648" y="202" class="lbl">DS9092L iButton probe</text>
+  <text x="648" y="220" class="sub">sprung contact cup + green LED;</text>
+  <text x="648" y="236" class="sub">touch source fob, then RW1990 blank</text>
+
+  <!-- case (callout on the left, clear of the Cardputer) -->
+  <path class="lead" d="M360 282 C 300 282, 240 270, 180 264"/>
+  <circle cx="360" cy="282" r="2.5" fill="#777"/>
+  <text x="60" y="250" class="lbl">3D-printed case</text>
+  <text x="60" y="268" class="sub">Pro Micro (ATmega32U4) inside;</text>
+  <text x="60" y="284" class="sub">reads iButton + writes RW1990</text>
+
+  <!-- studs -->
+  <path class="lead" d="M412 400 C 360 440, 300 455, 220 452"/>
+  <circle cx="412" cy="400" r="2.5" fill="#777"/>
+  <text x="60" y="450" class="lbl">LEGO-compatible studs</text>
+  <text x="60" y="468" class="sub">Ø4.8 mm · 8 mm pitch — clips onto</text>
+  <text x="60" y="484" class="sub">the Cardputer ADV LEGO holes / a brick</text>
+
+  <!-- usb -->
+  <path class="lead" d="M660 350 C 660 500, 520 520, 430 520"/>
+  <circle cx="660" cy="350" r="2.5" fill="#777"/>
+  <text x="150" y="524" class="lbl" text-anchor="end" transform="translate(0,0)"> </text>
+  <text x="200" y="524" class="sub">short USB cable → power + serial (/dev/ttyACM0) → `button` app</text>
+
+  <text x="60" y="560" class="sub">SCAFFOLD mockup, not to scale. Clone only fobs you own or are authorized to copy.</text>
+</svg>

@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 11:37:27 -0800
+Subject: [PATCH] shell: Esc on home locks, held it restarts; Tab is only find
+
+A tap of Esc on home locks and turns the screen off, as a phone's side
+button; held, it opens the restart dialog as before. Tab held no longer
+locks, on home or over an app: Tab is find. Over an app the lock is the
+switcher's 6. The menu shows Find on Tab, Lock on Esc, Power on hold Esc.
+
+---
+ crates/gh0st-shell/examples/mockups.rs |  6 ++--
+ crates/gh0st-shell/src/keys_card.rs    |  2 +-
+ crates/gh0st-shell/src/power.rs        |  2 +-
+ crates/gh0st-shell/src/run.rs          | 45 ++++++++++++--------------
+ crates/gh0st/tests/lock_sim.rs         | 23 ++++++-------
+ crates/gh0st/tests/power_sim.rs        |  7 ++--
+ docs/apps.md                           | 12 +++----
+ docs/beta.md                           |  2 +-
+ docs/design.md                         |  9 +++---
+ 9 files changed, 49 insertions(+), 59 deletions(-)
+
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index 3add558..a85e502 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -546,10 +546,10 @@ fn home_menu(t: &Theme, stock: Option<&Path>, sel: usize, card: Option<&str>) ->
+         row("Folder", Some("None"), None, "o"),
+         row("Layout", Some("Grid"), None, "l"),
+         row("Sort", Some("Default"), None, ""),
+-        row("Find", None, None, "s"),
++        row("Find", None, None, "Tab"),
+         row("Notifications", None, Some("2"), ""),
+-        row("Lock", None, None, "Tab"),
+-        row("Power", None, None, "Esc"),
++        row("Lock", None, None, "Esc"),
++        row("Power", None, None, "hold Esc"),
+     ];
+     let top = home::menu_top(home::menu_fit(t), rows.len(), sel, 0);
+     home::draw_menu(&mut c, t, &rows, sel, top, false);
+diff --git a/crates/gh0st-shell/src/keys_card.rs b/crates/gh0st-shell/src/keys_card.rs
+index 3c6baea..71cda3c 100644
+--- a/crates/gh0st-shell/src/keys_card.rs
++++ b/crates/gh0st-shell/src/keys_card.rs
+@@ -18,7 +18,7 @@ pub const ROWS: [[Hint<'static>; 2]; 5] = [
+     [h("1-9", "nth item"), h("r", "rename")],
+     [h("Tab", "find"), h("o", "folder")],
+     [h("4", "apps"), h("s", "status")],
+-    [h("0", "menu"), h("Esc", "hold: power")],
++    [h("0", "menu"), h("Esc", "lock")],
+ ];
+ 
+ const CLOSE: [Hint<'static>; 1] = [h("Esc", "close")];
+diff --git a/crates/gh0st-shell/src/power.rs b/crates/gh0st-shell/src/power.rs
+index e1b77ed..3978cd9 100644
+--- a/crates/gh0st-shell/src/power.rs
++++ b/crates/gh0st-shell/src/power.rs
+@@ -1,6 +1,6 @@
+ //! The power dialog: Restart on 6, a chip held 0.7 s, as the design system
+ //! holds an action that closes every app. Esc held on home opens it, and so
+-//! does Power in home's menu. Esc cancels. There is no Off: the side switch
++//! does Power in home's menu (a tap of Esc on home locks). Esc cancels. There is no Off: the side switch
+ //! powers off, through a full shutdown (gh0st-power), and a power off from
+ //! here would only halt with the power still on. No I/O here: the shell
+ //! runs the helper.
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index d4eaef7..18656de 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -9,7 +9,7 @@
+ 
+ use crate::folder_card::{self, FolderCard};
+ use crate::gesture::MediaGesture;
+-use crate::hold::{HeldKey, LOCK_HOLD_MS, TabHold};
++use crate::hold::{HeldKey, TabHold};
+ use crate::home::{self, Entry, Home, Icon, Layout, Mode, Picture, Size, Sort};
+ use crate::lock::{self, Lock};
+ use crate::mouse::{self, Cursor, Press};
+@@ -1246,9 +1246,9 @@ impl Shell {
+         }
+     }
+ 
+-    /// Esc held on home fills toward the power dialog; in the dialog, a
+-    /// held chip fills toward its action. Each runs only if its key is
+-    /// still down at the end.
++    /// Esc held on home fills toward the power dialog (a tap locks, see
++    /// home's keys); in the dialog, a held chip fills toward its action.
++    /// Each runs only if its key is still down at the end.
+     fn power_tick(&mut self, now: u64) {
+         match self.esc_hold.tick(now) {
+             HoldTick::Idle => {}
+@@ -2370,9 +2370,6 @@ impl Shell {
+                 // Over an app no shell key repeats, so no repeat wakeups.
+                 (!app).then(|| self.kb.repeat_at()).flatten(),
+                 self.toast.as_ref().map(|t| t.1),
+-                (!app)
+-                    .then_some(self.tab_down.map(|t| t + LOCK_HOLD_MS))
+-                    .flatten(),
+                 self.rescan_at,
+                 self.player.deadline(),
+                 (shell && self.screen == Screen::Switcher && self.next_frame(now).is_none())
+@@ -2590,8 +2587,9 @@ impl Shell {
+                 }
+                 let os_tab = c == code::TAB && self.tab_os;
+                 // Over an app the shell only listens: Tab reaches the app too.
++                // Tab held no longer locks (Tab is find; Esc held on home
++                // locks), so tab_hold is never fed and stays idle.
+                 if self.app_front() && !os_tab {
+-                    self.tab_hold.key(c, v, now, self.held.len() == 1);
+                     // One the shell types into gets every key, as it would
+                     // from the device.
+                     if let Some(t) = self.tasks.front() {
+@@ -2842,10 +2840,6 @@ impl Shell {
+         if self.screen != Screen::Off {
+             self.guard_background();
+         }
+-        if self.tab_down.is_some_and(|t| now >= t + LOCK_HOLD_MS) {
+-            self.tab_down = None;
+-            self.lock_now(now);
+-        }
+         if self.screen == Screen::Locked && (self.lock.tick(now) || self.lock_waiting()) {
+             self.dirty = true;
+         }
+@@ -2872,9 +2866,6 @@ impl Shell {
+         {
+             o.refresh(self.display.as_mut());
+         }
+-        if self.tab_hold.update(now).lock {
+-            self.pending = Some(Pending::Lock);
+-        }
+         let d = self.esc.update(now, self.esc_down || self.mouse_held != 0);
+         let pgid = self.tasks.front().map_or(0, |t| t.pgid);
+         if d.terminate {
+@@ -4706,8 +4697,8 @@ impl Shell {
+                 State::Press => self.tab_down = Some(now),
+                 // A tap on home opens search, as Spotlight would, and a
+                 // second tap puts it away. Over the switcher it closes it.
+-                // A hold locks the screen instead (see tick). The switcher
+-                // itself is 4 or Fn+Tab.
++                // Held it does nothing more: Esc held on home locks. The
++                // switcher itself is 4 or Fn+Tab.
+                 State::Release if self.tab_down.take().is_some() => match self.screen {
+                     Screen::Switcher => self.switcher_back(),
+                     Screen::Home if self.home.mode() == Mode::Search => {
+@@ -5714,8 +5705,10 @@ impl Shell {
+             self.move_key(&k);
+             return;
+         }
+-        // Held, Esc opens the power dialog. Esc out of search never starts
+-        // it: that press was search's. In a folder it is Back, at once.
++        // Tapped, Esc locks and the screen goes dark, as a phone's side
++        // button; held, it opens the power dialog (restart). Esc out of
++        // search never starts it: that press was search's. In a folder it
++        // is Back, at once.
+         if k.is(code::ESC) {
+             match k.state {
+                 State::Press if self.close_folder() => {}
+@@ -5724,7 +5717,9 @@ impl Shell {
+                     self.dirty = true;
+                 }
+                 State::Release if self.esc_hold.let_go(k.code) => {
+-                    self.toast("Hold Esc for power");
++                    let now = rt::now_ms();
++                    self.lock_now(now);
++                    self.screen_off(now);
+                 }
+                 _ => {}
+             }
+@@ -5828,7 +5823,7 @@ impl Shell {
+                     ),
+                     MenuAct::Layout => ("Layout".into(), self.home.layout().label().into(), "l"),
+                     MenuAct::Sort => ("Sort".into(), self.home.sort().label().into(), ""),
+-                    MenuAct::Find => ("Find".into(), String::new(), "g"),
++                    MenuAct::Find => ("Find".into(), String::new(), "Tab"),
+                     MenuAct::Keys => ("Keys".into(), String::new(), "?"),
+                     MenuAct::Notices => (
+                         "Notifications".into(),
+@@ -5838,8 +5833,8 @@ impl Shell {
+                         },
+                         "",
+                     ),
+-                    MenuAct::Lock => ("Lock".into(), String::new(), "Tab"),
+-                    MenuAct::Power => ("Power".into(), String::new(), "Esc"),
++                    MenuAct::Lock => ("Lock".into(), String::new(), "Esc"),
++                    MenuAct::Power => ("Power".into(), String::new(), "hold Esc"),
+                 };
+                 let dim = match act {
+                     MenuAct::Pin | MenuAct::Move | MenuAct::Rename => target.is_none(),
+@@ -5914,7 +5909,7 @@ impl Shell {
+                 None
+             }
+             None if k.is(code::ENTER) => Some(here),
+-            None if k.is(code::TAB) => Some(MenuAct::Lock),
++            None if k.is(code::TAB) => Some(MenuAct::Find),
+             None => match k.ch {
+                 Some('p') => Some(MenuAct::Pin),
+                 Some('m') => Some(MenuAct::Move),
+@@ -7153,7 +7148,7 @@ impl Shell {
+                     &t,
+                     bottom,
+                     info,
+-                    "Hold for power",
++                    "Hold to restart",
+                     Some(pc),
+                 );
+             } else if let Some((icon, label, pct)) = self.level {
+diff --git a/crates/gh0st/tests/lock_sim.rs b/crates/gh0st/tests/lock_sim.rs
+index 026217a..4732855 100644
+--- a/crates/gh0st/tests/lock_sim.rs
++++ b/crates/gh0st/tests/lock_sim.rs
+@@ -28,8 +28,8 @@ echo "me P 2026-11-23 0 99999 7 -1"
+ 
+ /// Tab then Enter opens the field; a password and Enter check it.
+ const UNLOCK: &str = "wait 300\ntab\nenter\nwait 100\ntype hunter22\nenter\nwait 600\n";
+-/// Tab held locks again.
+-const RELOCK: &str = "down tab\nwait 3200\nup tab\nwait 400\n";
++/// Esc tapped on home locks again (and the screen goes dark; Tab wakes it).
++const RELOCK: &str = "esc\nwait 400\n";
+ 
+ struct Run {
+     log: String,
+@@ -336,23 +336,20 @@ fn with_app_config(name: &str, keys: &str, json: &str) -> String {
+     String::from_utf8_lossy(&out.stderr).into_owned()
+ }
+ 
+-/// Tab held 3 s over an app locks once Tab is up; the unlock brings the
+-/// app back.
++/// Over an app, Tab held does nothing in the shell (Tab is find; Esc on
++/// home locks). The lock over an app is the switcher's 6; the unlock
++/// brings the app back.
+ #[test]
+-fn tab_held_over_an_app_locks_and_the_unlock_brings_it_back() {
++fn the_switcher_locks_over_an_app_and_the_unlock_brings_it_back() {
+     let keys = "wait 600\nenter\nwait 800\ndown tab\nwait 3200\nup tab\nwait 600\n\
+-                tab\nenter\nwait 800\n";
++                fn+tab\nwait 800\n6\nwait 600\ntab\nenter\nwait 800\n";
+     let shell = with_app("tab-app", keys);
+-    let hint = shell.find("strip says Hold Tab to lock").expect(&shell);
+-    let go = shell
+-        .find("strip says Let go of Tab to lock")
+-        .expect(&shell);
+-    assert!(hint < go, "{shell}");
++    assert!(!shell.contains("Hold Tab to lock"), "{shell}");
+     let paused = shell.find("paused Alpha").expect(&shell);
+     let locked = shell.find("gh0st shell: locked").expect(&shell);
+     let unlocked = shell.find("gh0st shell: unlocked").expect(&shell);
+     let resumed = shell.find("resumed Alpha").expect(&shell);
+-    assert!(hint < paused && paused < locked, "{shell}");
++    assert!(paused < locked, "{shell}");
+     assert!(locked < unlocked && unlocked < resumed, "{shell}");
+ }
+ 
+@@ -399,7 +396,7 @@ fn frames_between(shell: &str, from: &str, to: &str) -> usize {
+ /// app comes back once it is off; with animations off it comes back at once.
+ #[test]
+ fn the_unlock_slides_off_the_app_before_it_resumes() {
+-    let keys = "wait 600\nenter\nwait 800\ndown tab\nwait 3200\nup tab\nwait 600\n\
++    let keys = "wait 600\nenter\nwait 800\nfn+tab\nwait 800\n6\nwait 600\n\
+                 tab\nenter\nwait 800\n";
+     let shell = with_app("slide", keys);
+     let slid = frames_between(&shell, "gh0st shell: unlocked", "resumed Alpha");
+diff --git a/crates/gh0st/tests/power_sim.rs b/crates/gh0st/tests/power_sim.rs
+index 9ce4267..35fe89c 100644
+--- a/crates/gh0st/tests/power_sim.rs
++++ b/crates/gh0st/tests/power_sim.rs
+@@ -77,9 +77,10 @@ fn a_chip_let_go_early_says_to_hold_and_does_nothing() {
+ }
+ 
+ #[test]
+-fn esc_tapped_on_home_says_to_hold_it() {
++fn esc_tapped_on_home_locks_and_goes_dark() {
+     let out = run("tap", "wait 500\nesc\nwait 300\n");
+-    assert!(out.contains("toast Hold Esc for power"), "{out}");
++    assert!(out.contains("gh0st shell: locked"), "{out}");
++    assert!(out.contains("gh0st shell: dark"), "{out}");
+     assert!(!out.contains("gh0st shell: power"), "{out}");
+ }
+ 
+@@ -118,7 +119,7 @@ fn a_restart_says_so_and_takes_no_more_keys() {
+     // No wallpaper, so the frame is the bye screen pixel for pixel.
+     let (out, last) = run_frames("bye", keys, "\"gh0st.wallpaper\": \"off\", ");
+     assert!(out.contains("gh0st shell: power reboot"), "{out}");
+-    assert!(!out.contains("toast Hold Esc for power"), "{out}");
++    assert!(!out.contains("gh0st shell: locked"), "{out}");
+     let (w, h) = gh0st_ui::display::sim_size();
+     let t = gh0st_ui::theme::Theme::sized(gh0st_ui::theme::named(None), w, h);
+     let mut c = gh0st_ui::Canvas::new(t.m.width, t.m.height);
+diff --git a/docs/apps.md b/docs/apps.md
+index 9a7d3f5..277b4a1 100644
+--- a/docs/apps.md
++++ b/docs/apps.md
+@@ -402,18 +402,14 @@ for it, as Fn+Tab parks it, and gets `pause` and `resume` on its link.
+ 
+ - Fn+Tab pauses the app in front and opens the switcher. On home it opens
+   the switcher too, and in the switcher or the notifications it goes back.
+-  On home a tap of Tab opens the switcher as well, and closes it. Tab held
+-  3 s on home or in the switcher locks; Fn+Tab held does not. An app the
++  On home a tap of Tab opens find, and closes it. Tab held does not lock
++  (a tap of Esc on home does). An app the
+   shell types into sees Fn but never that Tab. One that reads the device's
+   keyboard itself sees Fn down, Tab down and Tab up. The shell waits until
+   every key is up, then sends SIGSTOP to the group.
+ - Fn+K is Home, a key like any other: the app in front gets it.
+-- Over an app a plain Tab still reaches the app, and the shell listens too. Held
+-  alone, the strip says "Hold Tab to lock" at 1.5 s, its line filling to
+-  3 s; then it says to let go, and the lock comes when Tab is up, so the app sees the whole press.
+-  Another key while Tab is down means the app is in use: no lock. An app
+-  that grabs the keyboard hides Tab from the shell, so it can't be locked
+-  this way.
++- Over an app a plain Tab reaches the app; held, it does nothing in the shell.
++  To lock over an app: Fn+Tab, then 6 in the switcher.
+ - The shell keeps the app's last frame. Before it sends SIGCONT, it puts that
+   frame back on the panel, so an app that redraws only what changed still
+   looks right.
+diff --git a/docs/beta.md b/docs/beta.md
+index 76e038d..dffea23 100644
+--- a/docs/beta.md
++++ b/docs/beta.md
+@@ -67,7 +67,7 @@ Setup, once:
+ | Fn+H | Help: every key on this screen |
+ | Fn+Tab | Switch between open apps |
+ | Hold Esc | Close the app in front |
+-| Hold Tab | Lock, over an app too |
++| Esc on home | Lock, screen off |
+ | Hold Esc on home | Restart |
+ | Tab, then Enter | Unlock |
+ 
+diff --git a/docs/design.md b/docs/design.md
+index e10c31c..6412fd7 100644
+--- a/docs/design.md
++++ b/docs/design.md
+@@ -487,7 +487,7 @@ menu, then the page.
+   while it shows, so the page does not move: the bar's ground lit to
+   `surface`, an icon where the bar's sits, words with a key in a pill, and
+   a line along its foot in a tone, filling for a hold or draining for a
+-  countdown: "Hold Esc to close Notes", "Hold Tab to lock", "Battery low:
++  countdown: "Hold Esc to close Notes", "Hold Esc to lock", "Battery low:
+   shutting down in 15 s".
+ - **Level.** The volume and brightness keys show the level in the top bar's
+   place for 1.5 s.
+@@ -544,9 +544,10 @@ Installed puts the newest install first, and a folder where its newest app
+ would be. Home learns the order as it finds each app, so the apps it found
+ at its first start tie and keep the default order. Pins stay first.
+ 
+-Esc held 0.7 s on home, or Power in the menu, asks "Restart?". 6 Restart
+-is a held chip, as All in the switcher: every app closes first. A tap says
+-to hold it, and Esc cancels. A tap of Esc on home says "Hold Esc for power".
++A tap of Esc on home locks and turns the screen off at once, as a phone's
++side button. Esc held 0.7 s on home, or Power in the menu, asks
++"Restart?". 6 Restart is a held chip, as All in the switcher: every app
++closes first. A tap says to hold it, and Esc cancels.
+ There is no Off: the side switch powers off, through a full shutdown. While
+ the system goes down, restarting or shutting down, the screen shows the mark,
+ "Gh0st OS" and which it is. A flat battery shuts down with the power still
+-- 
+2.56.1
+

@@ -1,0 +1,4 @@
+# cp0 (doodad system/bluetooth): when the adapter appears, route its SCO audio
+# over HCI (what pi-bluetooth's bthelper does on Raspberry Pi OS). Hosts only, not the
+# hciX:N connection devices.
+ACTION=="add", SUBSYSTEM=="bluetooth", KERNEL=="hci[0-9]*", ENV{DEVTYPE}=="host", TAG+="systemd", ENV{SYSTEMD_WANTS}+="cp0-bt-sco@%k.service"

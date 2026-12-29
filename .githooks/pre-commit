@@ -1,0 +1,20 @@
+#!/bin/sh
+# Block commits that would leak personal details or secrets into this public repo.
+# Enable once per clone:  git config core.hooksPath .githooks
+# Leak patterns: tools/oss-scan.sh (generic list + your private list). gitleaks runs
+# too when it's installed. Never commit with --no-verify past a finding.
+root=$(git rev-parse --show-toplevel)
+err="$(git rev-parse --git-dir)/oss-scan.err"
+sh "$root/tools/oss-scan.sh" --staged >/dev/null 2>"$err"
+case $? in
+  0) ;;
+  1) sh "$root/tools/oss-scan.sh" --staged
+     echo "pre-commit: personal strings staged. Move the value into a setting, or mark a line 'oss-scan: ok'." >&2
+     exit 1 ;;
+  *) cat "$err" >&2; exit 1 ;;
+esac
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --no-banner --redact >/dev/null 2>&1 || {
+    echo "pre-commit: gitleaks found a secret in the staged changes. Never --no-verify past it." >&2; exit 1; }
+fi
+exit 0

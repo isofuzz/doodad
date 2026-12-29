@@ -1,0 +1,39 @@
+# doodad-lock: the passphrase, the PIN, the fscrypt key, and sudo while
+# unlocked. system/doodad-lock in the doodad repo. Copy it as it is: the
+# user comes from /etc/doodad/lock.env (install.sh writes it), and with no
+# DOODAD_USER the daemon takes uid 1000.
+[Unit]
+Description=doodad lock (passphrase, PIN, encrypted folders, sudo while unlocked)
+After=local-fs.target
+DefaultDependencies=yes
+
+[Service]
+# + runs it outside the sandbox below (no CAP_SYS_MODULE there); the kernel
+# would load these on first use anyway. chacha_neon is built in on 6.18.
+ExecStartPre=-+/sbin/modprobe -q -a adiantum nhpoly1305_neon
+EnvironmentFile=-/etc/doodad/lock.env
+ExecStart=/usr/bin/doodad-lock daemon $DOODAD_USER
+Restart=always
+RestartSec=1
+# /run/doodad keeps its flags across a daemon restart: the fscrypt key is
+# still in the kernel then, only the PIN is forgotten.
+RuntimeDirectory=doodad
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=doodad/lock
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+# full, not strict: the fscrypt key goes in with an ioctl on /.
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_IPC_LOCK CAP_DAC_READ_SEARCH
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

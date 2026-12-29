@@ -1,0 +1,14 @@
+[Unit]
+Description=cp0-grove-bus: the Grove port's own I2C bus (i2c-20 on G14/G15)
+After=systemd-modules-load.service sys-kernel-config.mount
+# NOT enabled by install.sh: loading it at every boot is a boot change and moves
+# G14/G15 off ttyS0 by default (opt-in; README.md).
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cp0-grove-bus load
+ExecStop=/usr/local/sbin/cp0-grove-bus unload
+
+[Install]
+WantedBy=multi-user.target

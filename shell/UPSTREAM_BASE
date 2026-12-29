@@ -1,0 +1,9 @@
+# The Gh0st OS commit the patches in shell/patches/ apply to (git am, in order).
+# Read by shell/build.sh: KEY=value lines, comments start with #.
+UPSTREAM_URL=https://github.com/therezor/CardPuterZeroOS.git
+UPSTREAM_COMMIT=7c848f586df5f3fee87c8674f5f3a85508b30bc0
+UPSTREAM_TAG=v0.7.1
+# Version our debs carry: DOODAD_BASE_VERSION+doodad.<suffix>. Above upstream's
+# 0.7.x so apt treats it as newer; the apt pin (system/cp0-gh0st-fork.pref)
+# keeps it whatever upstream ships.
+DOODAD_BASE_VERSION=0.7.3

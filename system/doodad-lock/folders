@@ -1,0 +1,50 @@
+# Folders encrypt-dir.sh --list moves into fscrypt, one per line. ~ is the
+# device user's home (DOODAD_USER, else whoever ran sudo, else uid 1000).
+# An example list: app data dirs from cp0-apps. Edit it to match your device.
+# Missing ones are skipped. Never list what must work before the first
+# unlock: Wi-Fi, Tailscale, ~/.config/cardputerzero, gh0st's own state, ~/apps.
+
+# secrets
+~/.config/homelab
+~/.config/cp0
+# a private settings overlay, if you keep one (settings, agent notes, private apps)
+~/site
+~/.config/voice
+~/.pi
+~/.ssh
+
+# personal
+~/Pictures
+~/sounds
+~/notes-outbox
+~/Downloads
+~/backups
+~/scratch
+~/.local/share/cp0
+~/.local/share/cp0-notes
+~/.local/state/cp0-notes
+~/.local/state/pi-agent-rust
+
+# loot (app data: ~/.local/share/<app> and ~/apps/<app>/data)
+~/.local/share/bugsweep
+~/.local/share/catch
+~/.local/share/cellwatch
+~/.local/share/cp0-usb
+~/.local/share/findcam
+~/.local/share/hashcat
+~/.local/share/lanwatch
+~/.local/share/lookup
+~/.local/share/net-tools
+~/.local/share/opsec
+~/.local/share/pn532killer
+~/.local/share/wardrive
+~/apps/code/data
+~/apps/flasher/data
+~/apps/handshake/data
+~/apps/ir/data
+~/apps/map/data
+~/apps/nfc/data
+~/apps/recon/data
+~/apps/recorder/data
+~/apps/recover/data
+~/apps/subghz/data

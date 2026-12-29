@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:31:56 -0800
+Subject: [PATCH] Settings: open or shut the agent window, and how long it
+ opens for
+
+System gains Agent window (off / N min left; Enter asks the PIN and opens it,
+or shuts an open one) and Agent window length (15 min to 4 h, default 1 h,
+gh0st.doodad.agent_window_min), below Encryption on doodad.
+---
+ crates/gh0st-core/src/config.rs           |  7 +++
+ crates/gh0st-settings/examples/mockups.rs | 29 ++++++++-
+ crates/gh0st-settings/src/app.rs          | 60 ++++++++++++++++++-
+ crates/gh0st-settings/src/model/mod.rs    |  4 ++
+ crates/gh0st-settings/src/model/pages.rs  | 71 ++++++++++++++++++++++-
+ 5 files changed, 165 insertions(+), 6 deletions(-)
+
+diff --git a/crates/gh0st-core/src/config.rs b/crates/gh0st-core/src/config.rs
+index b59f4e5..43aa053 100644
+--- a/crates/gh0st-core/src/config.rs
++++ b/crates/gh0st-core/src/config.rs
+@@ -131,6 +131,8 @@ pub mod key {
+     pub const VOLUME: &str = "volume";
+     /// Seconds before the screen goes dark, as stock stores it. 0 is never.
+     pub const DARK_TIME: &str = "dark_time";
++    /// doodad: minutes an agent window opens for (Settings > System).
++    pub const AGENT_WINDOW_MIN: &str = "gh0st.doodad.agent_window_min";
+     pub const PALETTE: &str = "gh0st.palette";
+     /// `12h`, else 24-hour.
+     pub const CLOCK: &str = "gh0st.clock";
+@@ -318,6 +320,11 @@ impl Config {
+         self.get_bool(key::DRIVE_AUTOMOUNT).unwrap_or(true)
+     }
+ 
++    /// doodad: how long Settings opens an agent window for, in minutes.
++    pub fn agent_window_min(&self) -> i64 {
++        self.get_int(key::AGENT_WINDOW_MIN).filter(|m| (1..=240).contains(m)).unwrap_or(60)
++    }
++
+     pub fn dark_secs(&self) -> i64 {
+         self.get_int(key::DARK_TIME).unwrap_or(DEFAULT_DARK_SECS)
+     }
+diff --git a/crates/gh0st-settings/examples/mockups.rs b/crates/gh0st-settings/examples/mockups.rs
+index f5ca0d2..00a95ef 100644
+--- a/crates/gh0st-settings/examples/mockups.rs
++++ b/crates/gh0st-settings/examples/mockups.rs
+@@ -116,6 +116,7 @@ fn sample_state() -> State {
+     State {
+         brightness: Some(80),
+         dark_secs: 30,
++        agent_window_min: 60,
+         volume: Some(60),
+         muted: false,
+         outputs: vec![
+@@ -644,15 +645,39 @@ fn scenes(palette: theme::Palette, all: bool) -> Vec<(&'static str, Canvas)> {
+                         &State {
+                             doodad: Some(gh0st_settings::model::pages::Doodad {
+                                 pin: true,
+-                                folders: 6,
++                                folders: 39,
++                                window: 1680,
+                             }),
+                             ..st.clone()
+                         },
+                         PageId::System,
+-                        5,
++                        7,
+                         None,
+                     ),
+                 ),
++                (
++                    "system-agent-pin",
++                    scene(
++                        &t,
++                        &State {
++                            doodad: Some(gh0st_settings::model::pages::Doodad {
++                                pin: true,
++                                folders: 39,
++                                window: 0,
++                            }),
++                            ..st.clone()
++                        },
++                        PageId::System,
++                        7,
++                        Some(Dialog::Text {
++                            title: "PIN: agents get sudo for 1 h".into(),
++                            placeholder: "PIN",
++                            text: "4821".into(),
++                            masked: true,
++                            secret: true,
++                        }),
++                    ),
++                ),
+                 ("advanced", s(PageId::Advanced, 0)),
+                 ("gpu-memory", s(PageId::Choose(Choice::GpuMem), 4)),
+                 ("cpu-mode", s(PageId::Choose(Choice::CpuMode), 0)),
+diff --git a/crates/gh0st-settings/src/app.rs b/crates/gh0st-settings/src/app.rs
+index adc3901..871c79b 100644
+--- a/crates/gh0st-settings/src/app.rs
++++ b/crates/gh0st-settings/src/app.rs
+@@ -5,7 +5,7 @@
+ 
+ use crate::bluez::{Ask as BtAsk, Bluez, Event as BtEvent, Op};
+ use crate::model::pages::{
+-    self, APP_ICONS, AppRow, DARK_TIMES, DARK_WIFI, Doodad, LOCK_AFTERS, Logs, State as PageState,
++    self, AGENT_WINDOWS, APP_ICONS, AppRow, DARK_TIMES, DARK_WIFI, Doodad, LOCK_AFTERS, Logs, State as PageState,
+ };
+ use crate::model::{
+     self, Act, Body, Choice, Command, ConnField, Dialog, Page as View, PageId, Place, Setting,
+@@ -48,6 +48,8 @@ enum Ask {
+     PinPassphrase,
+     PinNew(String),
+     PinRepeat(String, String),
++    /// doodad: the PIN that opens the agent window.
++    AgentPin,
+     /// A new value for a field of connection `.0`.
+     ConnField(String, ConnField),
+     /// The password for a helper call that asked for one.
+@@ -135,6 +137,7 @@ fn busy_label(kind: &NetJob) -> Option<&'static str> {
+         NetJob::Wallpaper => Some("Fitting the picture\u{2026}"),
+         NetJob::KeyringPrepare | NetJob::Password { .. } => Some("Changing the password\u{2026}"),
+         NetJob::Pin(_) => Some("Saving\u{2026}"),
++        NetJob::AgentWindow(true) => Some("Checking\u{2026}"),
+         _ => None,
+     }
+ }
+@@ -186,6 +189,8 @@ enum NetJob {
+     },
+     /// `doodad-lock pin`: set (true) or turned off.
+     Pin(bool),
++    /// `doodad-lock window`: opened (true) or shut.
++    AgentWindow(bool),
+     ConnQuery,
+     ShareWifi(String),
+     VerifyShare(String),
+@@ -410,6 +415,7 @@ impl Settings {
+             .as_ref()
+             .and_then(|bl| bl.get().map(|r| bl.percent(r)));
+         s.dark_secs = config.dark_secs();
++        s.agent_window_min = config.agent_window_min();
+         s.layout = Layout::of(&config);
+         s.sort = Sort::of(&config);
+         // The SDK switches the theme only after this key is handled, so the
+@@ -635,6 +641,14 @@ impl Settings {
+                     cx.settings().set_int(key::BRIGHTNESS, raw as i64);
+                 }
+             }
++            Setting::AgentWindowLength => {
++                let i = AGENT_WINDOWS
++                    .iter()
++                    .position(|&m| m == self.state.agent_window_min)
++                    .unwrap_or(2);
++                let next = AGENT_WINDOWS[cycle(i, d, AGENT_WINDOWS.len())];
++                cx.settings().set_int(key::AGENT_WINDOW_MIN, next);
++            }
+             Setting::DarkTime => {
+                 let i = DARK_TIMES
+                     .iter()
+@@ -1336,6 +1350,23 @@ impl Settings {
+                     Ask::PasswordCurrent,
+                 )
+             }
++            Command::AgentWindow => {
++                if self.state.doodad.as_ref().is_some_and(|d| d.window > 0) {
++                    self.run(cx, NetJob::AgentWindow(false), &["doodad-lock", "window", "off"]);
++                } else {
++                    let len = pages::minutes_label(self.state.agent_window_min);
++                    self.ask(
++                        Dialog::Text {
++                            title: format!("PIN: agents get sudo for {len}"),
++                            placeholder: "PIN",
++                            text: String::new(),
++                            masked: true,
++                            secret: true,
++                        },
++                        Ask::AgentPin,
++                    )
++                }
++            }
+             Command::Pin => self.ask(
+                 Dialog::Text {
+                     title: "Passphrase".into(),
+@@ -1583,6 +1614,20 @@ impl Settings {
+                 wipe(&mut cur);
+                 wipe(&mut new);
+             }
++            Ask::AgentPin => {
++                if !text.is_empty() {
++                    let min = self.state.agent_window_min.to_string();
++                    let mut input = format!("{text}\n");
++                    self.run_with(
++                        cx,
++                        NetJob::AgentWindow(true),
++                        &["doodad-lock", "window", &min],
++                        input.as_bytes(),
++                    );
++                    wipe(&mut input);
++                }
++                wipe(&mut text);
++            }
+             Ask::PinPassphrase => self.ask(
+                 Dialog::Text {
+                     title: "New PIN, or empty for none".into(),
+@@ -2724,6 +2769,19 @@ impl Settings {
+                     },
+                 )
+             }
++            NetJob::AgentWindow(open) => {
++                let text = match (ok, *open) {
++                    (true, true) => format!(
++                        "Agents have sudo for {}",
++                        pages::minutes_label(self.state.agent_window_min)
++                    ),
++                    (true, false) => "Agent window shut".to_string(),
++                    (false, true) => "Wrong PIN".to_string(),
++                    (false, false) => doodad_failure(&out),
++                };
++                said(cx, ok, &text);
++                self.refresh(cx);
++            }
+             NetJob::Pin(on) => {
+                 let text = match (ok, *on) {
+                     (true, true) => "PIN set".to_string(),
+diff --git a/crates/gh0st-settings/src/model/mod.rs b/crates/gh0st-settings/src/model/mod.rs
+index 4bbf949..b3829c8 100644
+--- a/crates/gh0st-settings/src/model/mod.rs
++++ b/crates/gh0st-settings/src/model/mod.rs
+@@ -70,6 +70,8 @@ pub enum PageId {
+ pub enum Setting {
+     Brightness,
+     DarkTime,
++    /// doodad: how long the agent window opens for.
++    AgentWindowLength,
+     Volume,
+     Mute,
+     /// Where sound plays.
+@@ -168,6 +170,8 @@ pub enum Command {
+     Password,
+     /// doodad: set, change or turn off the PIN.
+     Pin,
++    /// doodad: open the agent window with the PIN, or shut it.
++    AgentWindow,
+     Restart,
+     /// Wi-Fi country, by ISO code.
+     SetCountry(String),
+diff --git a/crates/gh0st-settings/src/model/pages.rs b/crates/gh0st-settings/src/model/pages.rs
+index bb9e142..36d5c8f 100644
+--- a/crates/gh0st-settings/src/model/pages.rs
++++ b/crates/gh0st-settings/src/model/pages.rs
+@@ -9,6 +9,8 @@ use gh0st_core::sysconf::{self, CpuMode, GpuMem, NmPrivacy};
+ 
+ /// Screen-off choices, in seconds. 0 is never.
+ pub const DARK_TIMES: &[i64] = &[15, 30, 60, 120, 300, 0];
++/// doodad: the agent window's lengths, in minutes.
++pub const AGENT_WINDOWS: &[i64] = &[15, 30, 60, 120, 240];
+ /// `gh0st.lock.after` in seconds of dark; -1 locks only by hand.
+ pub const LOCK_AFTERS: &[i64] = &[0, 60, 300, 900, -1];
+ /// `gh0st.dark.wifi_off`: seconds of dark before the radio goes off.
+@@ -311,6 +313,8 @@ impl std::fmt::Debug for Hotspot {
+ pub struct Doodad {
+     pub pin: bool,
+     pub folders: usize,
++    /// Seconds left in the agent window; 0 when shut.
++    pub window: u64,
+ }
+ 
+ impl Doodad {
+@@ -319,6 +323,11 @@ impl Doodad {
+         status.contains("secret=").then(|| Doodad {
+             pin: status.contains("pin=set") || status.contains("pin=off"),
+             folders: folders.trim().parse().unwrap_or(0),
++            window: status
++                .split_whitespace()
++                .find_map(|w| w.strip_prefix("window="))
++                .and_then(|v| v.parse().ok())
++                .unwrap_or(0),
+         })
+     }
+ }
+@@ -328,6 +337,8 @@ impl Doodad {
+ pub struct State {
+     pub brightness: Option<u8>,
+     pub dark_secs: i64,
++    /// doodad: minutes the agent window opens for.
++    pub agent_window_min: i64,
+     pub volume: Option<u8>,
+     pub muted: bool,
+     /// Where sound can play, and the name of where it plays now.
+@@ -504,6 +515,14 @@ pub fn lock_after_label(secs: i64) -> String {
+     }
+ }
+ 
++/// "1 h", "30 min".
++pub fn minutes_label(min: i64) -> String {
++    match min {
++        m if m >= 60 && m % 60 == 0 => format!("{} h", m / 60),
++        m => format!("{m} min"),
++    }
++}
++
+ pub fn dark_label(secs: i64) -> String {
+     match secs {
+         0 => "Never".into(),
+@@ -1659,14 +1678,14 @@ fn system(s: &State) -> Vec<Item> {
+         Item::new("power", "Restart", Value::None, Act::Run(Command::Restart)),
+     ];
+     if let Some(d) = &s.doodad {
+-        doodad_rows(d, &mut out);
++        doodad_rows(d, s.agent_window_min, &mut out);
+     }
+     out
+ }
+ 
+ /// doodad: the passphrase in the password's place, the PIN and what is
+ /// encrypted beside it, and no "Unlock with password": doodad always asks.
+-fn doodad_rows(d: &Doodad, out: &mut Vec<Item>) {
++fn doodad_rows(d: &Doodad, agent_min: i64, out: &mut Vec<Item>) {
+     let Some(at) = out.iter().position(|i| i.label == "Password") else {
+         return;
+     };
+@@ -1695,6 +1714,24 @@ fn doodad_rows(d: &Doodad, out: &mut Vec<Item>) {
+         at + 2,
+         Item::new("shield", "Encryption", Value::Text(folders), Act::None),
+     );
++    // Agents get sudo while locked for a while, after the PIN once.
++    let window = match d.window {
++        0 => "off".to_string(),
++        s => format!("{} min left", s.div_ceil(60)),
++    };
++    out.insert(
++        at + 3,
++        Item::new("cpu", "Agent window", Value::TextChevron(window), Act::Run(Command::AgentWindow)),
++    );
++    out.insert(
++        at + 4,
++        Item::new(
++            "timer",
++            "Agent window length",
++            Value::Choice(minutes_label(agent_min)),
++            Act::Set(Setting::AgentWindowLength),
++        ),
++    );
+ }
+ 
+ fn usb(s: &State) -> Vec<Item> {
+@@ -2129,6 +2166,31 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn the_agent_window_row_says_what_is_left_and_the_length_reads_plainly() {
++        let mut s = State {
++            agent_window_min: 120,
++            ..State::default()
++        };
++        s.doodad = Doodad::parse("secret=pin unlocked=0 open=1 pin=set window=1501", "6\n");
++        assert_eq!(s.doodad.as_ref().unwrap().window, 1501);
++        let p = build(&PageId::System, &s);
++        let row = |label: &str| {
++            (0..p.len())
++                .filter_map(|i| p.item(i))
++                .find(|it| it.label == label)
++                .map(|it| it.value.clone())
++        };
++        assert_eq!(row("Agent window"), Some(Value::TextChevron("26 min left".into())));
++        assert_eq!(row("Agent window length"), Some(Value::Choice("2 h".into())));
++        s.doodad = Doodad::parse("secret=pin unlocked=1 open=1 pin=set window=0", "6\n");
++        let p = build(&PageId::System, &s);
++        let off = (0..p.len()).filter_map(|i| p.item(i)).find(|it| it.label == "Agent window");
++        assert_eq!(off.unwrap().value, Value::TextChevron("off".into()));
++        assert_eq!(minutes_label(15), "15 min");
++        assert_eq!(minutes_label(240), "4 h");
++    }
++
+     #[test]
+     fn root_links_every_page_and_shows_the_network() {
+         let p = build(&PageId::Root, &state());
+@@ -2710,6 +2772,8 @@ mod tests {
+         let at = d.iter().position(|l| l == "Passphrase").unwrap();
+         assert_eq!(d[at + 1], "PIN");
+         assert_eq!(d[at + 2], "Encryption");
++        assert_eq!(d[at + 3], "Agent window");
++        assert_eq!(d[at + 4], "Agent window length");
+         assert!(!d.contains(&"Password".to_string()));
+         assert!(
+             !d.contains(&"Unlock with password".to_string()),
+@@ -2730,7 +2794,8 @@ mod tests {
+             Doodad::parse("secret=passphrase unlocked=0 open=0 pin=none", ""),
+             Some(Doodad {
+                 pin: false,
+-                folders: 0
++                folders: 0,
++                window: 0
+             })
+         );
+     }
+-- 
+2.56.1
+

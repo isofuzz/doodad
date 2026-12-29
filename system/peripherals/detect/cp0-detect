@@ -1,0 +1,76 @@
+#!/bin/sh
+# cp0-detect -- report what's physically plugged into the CardputerZero: the EXT
+# header cap AND any Grove-port unit, by probing known I2C addresses. A CLI
+# primitive for plug-and-play auto-config (and a scriptable companion to the
+# `gear` GUI). Read-only probes; never drives the EXT/radio pins.
+#
+#   cp0-detect            human summary (cap + units)
+#   cp0-detect json       {"cap":"lora|hydra|none","units":["env3",...]}
+#   cp0-detect cap        -> lora | hydra | none
+#   cp0-detect units      -> space-separated unit ids present on the Grove port
+#
+# EXT cap: LoRa-1262 has a PI4IO I/O-expander at I2C 0x43; the Hydra (CC1101+
+# nRF24) is SPI-only (detected by an nRF24 register probe). Grove units are
+# I2C, each at a known address.
+BUS=1
+# Built-in I2C addresses to ignore (IMU 0x68, battery 0x55, M5 IO-expander 0x4f,
+# keyboard/touch/misc 0x10/0x32/0x34) + the LoRa cap's own 0x43.
+BUILTIN="10 32 34 43 4f 55 68"
+
+_i2c_present() { command -v i2cget >/dev/null 2>&1 && i2cget -y "$BUS" "0x$1" >/dev/null 2>&1; }
+
+# map a Grove-unit I2C address -> unit id (second chip of a multi-chip unit omitted)
+_unit_for() {
+    case "$1" in
+        44|45) echo env3 ;;     # SHT30 temp/humidity (ENV III; QMP6988 @0x70 same unit)
+        29)    echo tof ;;      # VL53L0X distance
+        33)    echo thermal ;;  # MLX90640 thermal camera
+        3c|3d) echo oled ;;     # SSD1306 mini OLED
+        51)    echo rtc ;;      # HYM8563 RTC
+        *)     echo "" ;;
+    esac
+}
+
+_cap() {
+    if _i2c_present 43; then echo lora; return; fi
+    # No LoRa cap. Distinguishing the Hydra from an empty EXT slot needs an SPI
+    # probe (nRF24/CC1101 register read); if that helper is installed, use it,
+    # else report "other" (not the LoRa cap -- Hydra or empty).
+    if [ -x /usr/local/sbin/cp0-nrf24-present ] && /usr/local/sbin/cp0-nrf24-present >/dev/null 2>&1; then
+        echo hydra; return
+    fi
+    echo other
+}
+
+_units() {
+    command -v i2cdetect >/dev/null 2>&1 || return 0
+    # Grove units only appear when the port is live. cp0caps does it the safe way
+    # (never grove_fun by hand: system/grove/README.md) and says which bus; the
+    # rest state goes back after, so detection never changes pin routing out from
+    # under an app (e.g. the Hydra CC1101 on G14).
+    was=$(python3 -m cp0caps grove state 2>/dev/null)
+    live=$(python3 -m cp0caps grove live 2>/dev/null) || { python3 -m cp0caps grove safe >/dev/null 2>&1; return 0; }
+    gb=$(printf '%s' "$live" | sed -n 's/.*"bus": \([0-9]*\).*/\1/p'); gb=${gb:-$BUS}
+    found=""
+    for a in $(i2cdetect -y -r "$gb" 2>/dev/null | sed -n '2,$p' | grep -oiE '[0-9a-f]{2}' ); do
+        a=$(echo "$a" | tr 'A-F' 'a-f')
+        case " $BUILTIN 70 " in *" $a "*) continue ;; esac
+        u=$(_unit_for "$a"); [ -n "$u" ] && found="$found $u"
+    done
+    case "$was" in *'"power": false'*) python3 -m cp0caps grove safe >/dev/null 2>&1 ;; esac
+    echo $found | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+
+case "${1:-summary}" in
+    cap)   _cap ;;
+    units) _units ;;
+    json)
+        c=$(_cap); u=$(_units)
+        ua=$(echo "$u" | tr ' ' '\n' | sed '/^$/d' | sed 's/.*/"&"/' | paste -sd, -)
+        printf '{"cap":"%s","units":[%s]}\n' "$c" "$ua"
+        ;;
+    summary|*)
+        echo "EXT cap:  $(_cap)"
+        u=$(_units); echo "Grove units: ${u:-none}"
+        ;;
+esac

@@ -1,0 +1,12 @@
+# Runs on every push and pull request: leak scan, shell and python syntax,
+# shellcheck (errors only), and the Gh0st patch stack applying on upstream.
+name: check
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get install -y shellcheck
+      - run: git config --global user.email ci@example.invalid && git config --global user.name ci
+      - run: tools/check.sh --patches

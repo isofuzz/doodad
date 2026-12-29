@@ -1,0 +1,62 @@
+#!/bin/sh
+# cp0-bt-headphones: the root half of Settings > bluetooth > headphones.
+#
+# BlueZ keeps every bonded BR/EDR device on the kernel's accept list, and while
+# one is there the radio page scans (connectable for it). Device1.Blocked, which
+# Settings and the shell set with headphones off, makes the kernel refuse the
+# device's connections but leaves it on that list (tested 2026-12-26: PSCAN stays).
+# Only the management socket takes it off, and that needs root. So:
+#   headphones off  every paired audio device untrusted, blocked, and off the
+#                   accept list (btmgmt del-device): no page scan for it
+#   headphones on   back on the accept list (btmgmt add-device -a 1), so it can
+#                   reconnect when it's taken out of its case
+# The bond (keys) is kept either way.
+#
+# Runs from cp0-bt-headphones.path (Settings rewrote the user's WirePlumber
+# drop-in) and after bluetooth.service starts (bluetoothd puts every bonded
+# device back on the list when it loads). It reads one boolean from the user's
+# config and nothing else from them; addresses come from BlueZ.
+#   cp0-bt-headphones          apply the switch
+#   cp0-bt-headphones status   on|off
+set -u
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+U=$(id -nu 1000) || exit 0
+H=$(getent passwd "$U" | cut -d: -f6)
+
+on() {
+  python3 -I - "$H/.config/gh0st/settings.json" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+v = d.get("gh0st.bluetooth.headphones", d.get("gh0st", {}).get("bluetooth", {}).get("headphones"))
+sys.exit(0 if v is True else 1)
+PY
+}
+
+if [ "${1:-}" = status ]; then on && echo on || echo off; exit 0; fi
+
+# bluetoothd up and its devices loaded (it re-adds them as it starts).
+i=0
+until bluetoothctl show >/dev/null 2>&1; do
+  i=$((i + 1)); [ $i -lt 30 ] || exit 0; sleep 0.5
+done
+[ "${1:-}" = boot ] && sleep 3
+
+on && want=on || want=off
+bluetoothctl devices Paired 2>/dev/null | while read -r _ mac _; do
+  info=$(bluetoothctl info "$mac" 2>/dev/null)
+  # Plays to the user: Audio Sink, Handsfree, Headset. Never a phone (source/gateway).
+  echo "$info" | grep -qE 'UUID: (Audio Sink|Handsfree|Headset) ' || continue
+  echo "$info" | grep -q 'Bonded: yes' || continue
+  if [ "$want" = on ]; then
+    btmgmt add-device -a 1 -t 0 "$mac" >/dev/null 2>&1 && echo "$mac: on the accept list"
+  else
+    bluetoothctl untrust "$mac" >/dev/null 2>&1
+    bluetoothctl block "$mac" >/dev/null 2>&1
+    btmgmt del-device -t 0 "$mac" >/dev/null 2>&1
+    echo "$mac: blocked, off the accept list"
+  fi
+done
+exit 0

@@ -1,0 +1,398 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	fragment@0 {
+		target = <&i2s_clk_producer>;
+
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	fragment@1 {
+		target = <&gpio>;
+
+		__overlay__ {
+
+			tca8418_pins: tca8418_pins {
+				brcm,pins = <0x1b>;
+				brcm,function = <0x00>;
+				brcm,pull = <0x02>;
+				phandle = <0x02>;
+			};
+
+			sound_phones_pins: sound_phones_pins {
+				brcm,pins = <0x11>;
+				brcm,function = <0x00>;
+				brcm,pull = <0x02>;
+				phandle = <0x0a>;
+			};
+
+			grove_fun_pins: grove_fun_pins {
+				brcm,pins = <0x04>;
+				brcm,function = <0x01>;
+				brcm,pull = <0x00>;
+				phandle = <0x06>;
+			};
+		};
+	};
+
+	fragment@2 {
+		target = <&i2c1>;
+
+		__overlay__ {
+			#address-cells = <0x01>;
+			#size-cells = <0x00>;
+			clock-frequency = <0x186a0>;
+			status = "okay";
+
+			m5ioe1: gpio@4f {
+				compatible = "m5stack,m5ioe1";
+				reg = <0x4f>;
+				gpio-controller;
+				#gpio-cells = <0x02>;
+				ngpios = <0x10>;
+				#pwm-cells = <0x03>;
+				status = "okay";
+				phandle = <0x03>;
+
+				ext_usb_gpio_fun_pin: IO1 {
+					bias-disable;
+					phandle = <0x07>;
+				};
+
+				grove_5v_out_pin: IO4 {
+					bias-disable;
+					phandle = <0x09>;
+				};
+
+				ext_5v_out_pin: IO13 {
+					bias-disable;
+					phandle = <0x08>;
+				};
+			};
+
+			es8390: es8390@10 {
+				compatible = "everest,es8390";
+				reg = <0x10>;
+				#sound-dai-cells = <0x00>;
+				clock-names = "mclk";
+				clocks = <&es8390_mclk>;
+				snd_def-ADCL_PGA_Volume = <0x08>;
+				snd_def-ADCR_PGA_Volume = <0x08>;
+				status = "okay";
+				phandle = <0x0d>;
+			};
+
+			rx8130: rx8130@32 {
+				compatible = "epson,rx8130";
+				reg = <0x32>;
+				status = "okay";
+				phandle = <0x0f>;
+			};
+
+			tca8418@34 {
+				compatible = "m5stack,tca8418c";
+				reg = <0x34>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&tca8418_pins>;
+				interrupt-parent = <&gpio>;
+				interrupts = <0x1b 0x08>;
+				irq-gpios = <&gpio>, <0x1b 0x00>;
+				keypad,num-rows = <0x05>;
+				keypad,num-columns = <0x0a>;
+				rest-gpios = <&m5ioe1>, <0x02 0x01>;
+				tables-sel-led-gpio = <&m5ioe1>, <0x0a 0x01>;
+				capslock-led-gpio = <&m5ioe1>, <0x07 0x01>;
+				fn-led-gpio = <&m5ioe1>, <0x08 0x01>;
+				tables-sel-led-mode = <&m5ioe1>, <0xbf>;
+				capslock-led-mode = <&m5ioe1>, <0xbd>;
+				fn-led-mode = <&m5ioe1>, <0xbe>;
+				sym-button-code = <0x43>;
+				fn-button-code = <0x42>;
+				shift-button-code = <0x41>;
+				linux,keymap = <0x4000001 0x409000f 0x4040002 0x03 0x10004 0x20005 0x30006 0x40007 0x50008 0x60009 0x7000a 0x8000b 0x9000e 0x403017f 0x1000010 0x1010011 0x1020012 0x1030013 0x1040014 0x1050015 0x1060016 0x1070017 0x1080018 0x1090019 0x401002a 0x200001e 0x201001f 0x2020020 0x2030021 0x2040022 0x2050023 0x2060024 0x2070025 0x2080026 0x209001c 0x4020185 0x300001d 0x3010038 0x302002c 0x303002d 0x304002e 0x305002f 0x3060030 0x3070031 0x3080032 0x3090039>;
+				linux,keymap1 = <0x4000001 0x409000f 0x404001a 0x1b 0x10027 0x20028 0x30029 0x4002b 0x50033 0x60034 0x70035 0x8005e 0x9000e 0x403017f 0x1000037 0x1010045 0x1020046 0x1030047 0x1040048 0x1050049 0x106004a 0x107004b 0x108004c 0x109004d 0x401004e 0x200004f 0x2010050 0x2020051 0x2030000 0x2040052 0x2050053 0x2060055 0x2070056 0x2080059 0x209001c 0x4020185 0x300001d 0x3010038 0x3020000 0x3030000 0x3040000 0x305005a 0x306005b 0x307005c 0x308005d 0x3090039>;
+				linux,keymap2 = <0x4000001 0x409000f 0x404003b 0x3c 0x1003d 0x2003e 0x3003f 0x40040 0x50041 0x60042 0x70043 0x80044 0x9006f 0x403017f 0x10000a4 0x10100a5 0x10200a3 0x1030013 0x1040014 0x1050015 0x10600e0 0x10700e1 0x1080057 0x1090058 0x401002a 0x2000071 0x2010072 0x2020073 0x2030067 0x2040022 0x205008a 0x2060063 0x2070066 0x2080068 0x209001c 0x4020185 0x300001d 0x3010038 0x3020069 0x303006c 0x304006a 0x305002f 0x306006e 0x307006b 0x308006d 0x3090039>;
+			};
+		};
+	};
+
+	fragment@3 {
+		target-path = "/";
+
+		__overlay__ {
+
+			powerfail {
+				compatible = "cardputerzero,powerfail-suo";
+				debounce-ms = <0x1f4>;
+				interrupt-parent = <&gpio>;
+				interrupts = <0x06 0x02>;
+				irq-gpios = <&gpio>, <0x06 0x00>;
+				backlight = <&backlight_pwm>;
+				disabled-gpios = <&m5ioe1>, <0x0b 0x01>;
+			};
+
+			es8390_mclk: es8390_mclk {
+				compatible = "fixed-clock";
+				#clock-cells = <0x00>;
+				clock-frequency = <0xbb8000>;
+				phandle = <0x01>;
+			};
+
+			backlight_power: backlight-regulator {
+				compatible = "regulator-fixed";
+				regulator-name = "backlight-vcc";
+				regulator-min-microvolt = <0x325aa0>;
+				regulator-max-microvolt = <0x325aa0>;
+				regulator-boot-on;
+				phandle = <0x05>;
+			};
+
+			backlight_pwm: backlight {
+				compatible = "m5stack,pwm-backlight";
+				pwms = <&m5ioe1>, <0x03 0xc350 0x00>;
+				brightness-levels = <0x00 0x1f4 0x3e8 0x5dc 0x7d0 0x9c4 0xbb8 0xdac 0xfa0 0x1194 0x1388 0x157c 0x1770 0x1964 0x1b58 0x1d4c 0x1f40 0x2134 0x2328 0x251c 0x2710 0x2904 0x2af8 0x2cec 0x2ee0 0x30d4 0x32c8 0x34bc 0x36b0 0x38a4 0x3a98 0x3c8c 0x3e80 0x4074 0x4268 0x445c 0x4650 0x4844 0x4a38 0x4c2c 0x4e20 0x5014 0x5208 0x53fc 0x55f0 0x57e4 0x59d8 0x5bcc 0x5dc0 0x5fb4 0x61a8 0x639c 0x6590 0x6784 0x6978 0x6b6c 0x6d60 0x6f54 0x7148 0x733c 0x7530 0x7724 0x7918 0x7b0c 0x7d00 0x7ef4 0x80e8 0x82dc 0x84d0 0x86c4 0x88b8 0x8aac 0x8ca0 0x8e94 0x9088 0x927c 0x9470 0x9664 0x9858 0x9a4c 0x9c40 0x9e34 0xa028 0xa21c 0xa410 0xa604 0xa7f8 0xa9ec 0xabe0 0xadd4 0xafc8 0xb1bc 0xb3b0 0xb5a4 0xb798 0xb98c 0xbb80 0xbd74 0xbf68 0xc15c 0xc350>;
+				default-brightness-level = <0x4b>;
+				power-supply = <&backlight_power>;
+				force-enable-on-init;
+				phandle = <0x04>;
+			};
+
+			spk_mute_switch: spk-mute-switch {
+				compatible = "simple-audio-amplifier";
+				m5stack,mono;
+				enable-gpios = <&gpio>, <0x18 0x00>;
+				sound-name-prefix = "Speaker Switch";
+				phandle = <0x0b>;
+			};
+
+			leds {
+				compatible = "gpio-leds";
+				pinctrl-names = "default";
+				pinctrl-0 = <&grove_fun_pins>, <&ext_usb_gpio_fun_pin>, <&ext_5v_out_pin>, <&grove_5v_out_pin>;
+
+				grove_fun {
+					label = "grove_fun";
+					gpios = <&gpio>, <0x04 0x00>;
+					default-state = "off";
+				};
+
+				ext_usb_gpio_fun {
+					label = "ext_usb_gpio_fun";
+					gpios = <&m5ioe1>, <0x00 0x00>;
+					default-state = "off";
+				};
+
+				ext_5v_out {
+					label = "ext_5v_out";
+					gpios = <&m5ioe1>, <0x0c 0x00>;
+					default-state = "off";
+				};
+
+				grove_5v_out {
+					label = "grove_5v_out";
+					gpios = <&m5ioe1>, <0x03 0x00>;
+					default-state = "off";
+				};
+			};
+
+			sound {
+				pinctrl-names = "default";
+				pinctrl-0 = <&sound_phones_pins>;
+				compatible = "m5stack,cardputerzero-audio";
+				simple-audio-card,name = "ES8389-Audio";
+				simple-audio-card,fully-routed;
+				status = "okay";
+				simple-audio-card,hp-det-gpios = <&gpio>, <0x11 0x00>;
+				m5stack,hp-mute-pins = "Speaker";
+				m5stack,hp-absent-controls = "PGAL Select=Line 1P", "PGAR Select=Line 1N";
+				m5stack,hp-present-controls = "PGAL Select=Line 2P", "PGAR Select=Line 2N";
+				simple-audio-card,aux-devs = <&spk_mute_switch>;
+				simple-audio-card,widgets = "Headphone", "Headphones", "Microphone", "Mic Jack", "Speaker", "Speaker";
+				simple-audio-card,pin-switches = "Mic Jack", "Speaker";
+				simple-audio-card,routing = "Headphones", "HPOL", "Headphones", "HPOR", "INPUT1", "Mic Jack", "INPUT2", "Mic Jack", "Speaker Switch DRV", "HPOL", "Speaker", "Speaker Switch DRV";
+
+				simple-audio-card,dai-link {
+					format = "i2s";
+					bitclock-master = <&dailink0_master>;
+					frame-master = <&dailink0_master>;
+
+					dailink0_master: cpu {
+						sound-dai = <&i2s_clk_producer>;
+						phandle = <0x0c>;
+					};
+
+					dailink0_slave: codec {
+						sound-dai = <&es8390>;
+						phandle = <0x10>;
+					};
+				};
+			};
+		};
+	};
+
+	fragment@4 {
+		target = <&spi0>;
+
+		__overlay__ {
+			status = "okay";
+			#address-cells = <0x01>;
+			#size-cells = <0x00>;
+			num-cs = <0x02>;
+			cs-gpios = <&gpio>, <0x08 0x01>, <&gpio>, <0x07 0x01>;
+
+			display: st7789v@0 {
+				compatible = "cardputerzero,st7789v_lcd", "panel-mipi-dbi-m5stack";
+				reg = <0x00>;
+				spi-max-frequency = <0x3938700>;
+				dc-gpios = <&gpio>, <0x19 0x00>;
+				backlight = <&backlight_pwm>;
+				write-only;
+				format = "r5g6b5";
+				width-mm = <0x1a>;
+				height-mm = <0x0e>;
+				phandle = <0x11>;
+
+				panel-timing {
+					clock-frequency = <0x1e0780>;
+					hactive = <0x140>;
+					vactive = <0xaa>;
+					hfront-porch = <0x00>;
+					hsync-len = <0x00>;
+					hback-porch = <0x00>;
+					vfront-porch = <0x00>;
+					vsync-len = <0x00>;
+					vback-porch = <0x23>;
+				};
+			};
+		};
+	};
+
+	fragment@5 {
+		target = <&spidev0>;
+
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+
+	fragment@7 {
+		target-path = "/soc/mmcnr@7e300000/wifi@1";
+
+		__overlay__ {
+			brcm,ccode-map-trivial;
+		};
+	};
+
+	__symbols__ {
+		tca8418_pins = "/fragment@1/__overlay__/tca8418_pins";
+		sound_phones_pins = "/fragment@1/__overlay__/sound_phones_pins";
+		grove_fun_pins = "/fragment@1/__overlay__/grove_fun_pins";
+		m5ioe1 = "/fragment@2/__overlay__/gpio@4f";
+		ext_usb_gpio_fun_pin = "/fragment@2/__overlay__/gpio@4f/IO1";
+		grove_5v_out_pin = "/fragment@2/__overlay__/gpio@4f/IO4";
+		ext_5v_out_pin = "/fragment@2/__overlay__/gpio@4f/IO13";
+		es8390 = "/fragment@2/__overlay__/es8390@10";
+		rx8130 = "/fragment@2/__overlay__/rx8130@32";
+		es8390_mclk = "/fragment@3/__overlay__/es8390_mclk";
+		backlight_power = "/fragment@3/__overlay__/backlight-regulator";
+		backlight_pwm = "/fragment@3/__overlay__/backlight";
+		spk_mute_switch = "/fragment@3/__overlay__/spk-mute-switch";
+		dailink0_master = "/fragment@3/__overlay__/sound/simple-audio-card,dai-link/cpu";
+		dailink0_slave = "/fragment@3/__overlay__/sound/simple-audio-card,dai-link/codec";
+		display = "/fragment@4/__overlay__/st7789v@0";
+	};
+
+	__fixups__ {
+		i2s_clk_producer = "/fragment@0:target:0", "/fragment@3/__overlay__/sound/simple-audio-card,dai-link/cpu:sound-dai:0";
+		gpio = "/fragment@1:target:0", "/fragment@2/__overlay__/tca8418@34:interrupt-parent:0", "/fragment@2/__overlay__/tca8418@34:irq-gpios:0", "/fragment@3/__overlay__/powerfail:interrupt-parent:0", "/fragment@3/__overlay__/powerfail:irq-gpios:0", "/fragment@3/__overlay__/spk-mute-switch:enable-gpios:0", "/fragment@3/__overlay__/leds/grove_fun:gpios:0", "/fragment@3/__overlay__/sound:simple-audio-card,hp-det-gpios:0", "/fragment@4/__overlay__:cs-gpios:0", "/fragment@4/__overlay__:cs-gpios:12", "/fragment@4/__overlay__/st7789v@0:dc-gpios:0";
+		i2c1 = "/fragment@2:target:0";
+		spi0 = "/fragment@4:target:0";
+		spidev0 = "/fragment@5:target:0";
+	};
+
+	__local_fixups__ {
+
+		fragment@2 {
+
+			__overlay__ {
+
+				es8390@10 {
+					clocks = <0x00>;
+				};
+
+				tca8418@34 {
+					pinctrl-0 = <0x00>;
+					rest-gpios = <0x00>;
+					tables-sel-led-gpio = <0x00>;
+					capslock-led-gpio = <0x00>;
+					fn-led-gpio = <0x00>;
+					tables-sel-led-mode = <0x00>;
+					capslock-led-mode = <0x00>;
+					fn-led-mode = <0x00>;
+				};
+			};
+		};
+
+		fragment@3 {
+
+			__overlay__ {
+
+				powerfail {
+					backlight = <0x00>;
+					disabled-gpios = <0x00>;
+				};
+
+				backlight {
+					pwms = <0x00>;
+					power-supply = <0x00>;
+				};
+
+				leds {
+					pinctrl-0 = <0x00 0x04 0x08 0x0c>;
+
+					ext_usb_gpio_fun {
+						gpios = <0x00>;
+					};
+
+					ext_5v_out {
+						gpios = <0x00>;
+					};
+
+					grove_5v_out {
+						gpios = <0x00>;
+					};
+				};
+
+				sound {
+					pinctrl-0 = <0x00>;
+					simple-audio-card,aux-devs = <0x00>;
+
+					simple-audio-card,dai-link {
+						bitclock-master = <0x00>;
+						frame-master = <0x00>;
+
+						codec {
+							sound-dai = <0x00>;
+						};
+					};
+				};
+			};
+		};
+
+		fragment@4 {
+
+			__overlay__ {
+
+				st7789v@0 {
+					backlight = <0x00>;
+				};
+			};
+		};
+	};
+};

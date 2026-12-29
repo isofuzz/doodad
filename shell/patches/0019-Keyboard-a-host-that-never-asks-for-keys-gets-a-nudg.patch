@@ -1,0 +1,493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 16:42:35 +0000
+Subject: [PATCH] Keyboard: a host that never asks for keys gets a nudge
+
+BlueZ's own services move by two handles depending on whether Low Energy
+was on when it started, so a service restart and a later boot can give
+different layouts. If the link was cut off too, a phone can miss the
+Service Changed indication. It then connects, asks only for the battery,
+and gets no keys or mouse until Keyboard is closed and opened.
+
+When a paired host hasn't asked for key reports 10 seconds after it
+connects, the app registers its services again on the live link. About one
+time in eight the phone rereads them and still doesn't ask, so 10 seconds
+later the app lets it go and advertises for it to come back. One more
+registration follows if needed, then it stops.
+
+BlueZ keeps a host's subscription while it is away and doesn't repeat
+StartNotify, so the app remembers which hosts have asked and leaves a
+normal reconnect alone.
+
+(cherry picked from upstream therezor/CardPuterZeroOS commit 86f485d03a09d3f737fb7d8218294d9a9dd65775)
+---
+ crates/gh0st-keyboard/src/app.rs       | 27 +++++++-
+ crates/gh0st-keyboard/src/link/ble.rs  | 94 ++++++++++++++++++++++++--
+ crates/gh0st-keyboard/src/link/fake.rs |  9 +++
+ crates/gh0st-keyboard/src/link/mod.rs  | 10 +++
+ crates/gh0st-keyboard/tests/ble.rs     | 74 ++++++++++++++++++++
+ crates/gh0st-keyboard/tests/pages.rs   | 16 +++++
+ docs/keyboard.md                       |  8 +++
+ 7 files changed, 232 insertions(+), 6 deletions(-)
+
+diff --git a/crates/gh0st-keyboard/src/app.rs b/crates/gh0st-keyboard/src/app.rs
+index 54000cb..a07f46b 100644
+--- a/crates/gh0st-keyboard/src/app.rs
++++ b/crates/gh0st-keyboard/src/app.rs
+@@ -29,6 +29,9 @@ pub const USB_SYSTEM: &str = "keyboard.usb_system";
+ /// Shows typed characters on the typing screen, or dots.
+ pub const SHOW_TYPED: &str = "keyboard.show_typed";
+ 
++/// How long a connected host has to ask for keys. A phone takes up to 5 s.
++const UNHEARD_MS: u64 = 10_000;
++
+ /// Where keys go.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub enum Target {
+@@ -519,6 +522,8 @@ pub struct App {
+     opening: Option<(Option<Target>, Open)>,
+     /// Runs only while USB reports wait for the host.
+     usb_tick: Option<Timer>,
++    /// Runs while a connected host hasn't asked for keys.
++    unheard: Option<Timer>,
+ }
+ 
+ impl App {
+@@ -531,6 +536,7 @@ impl App {
+             real: true,
+             opening: None,
+             usb_tick: None,
++            unheard: None,
+         }
+     }
+ 
+@@ -548,6 +554,7 @@ impl App {
+             real: false,
+             opening: None,
+             usb_tick: None,
++            unheard: None,
+         }
+     }
+ 
+@@ -605,7 +612,8 @@ impl App {
+ 
+     /// Joins every link fd to the loop, and drops the ones gone. Also
+     /// hands a new helper to the SDK, runs the USB queue's timer only
+-    /// while reports wait, and keeps Fn+Q, W and E only while a computer
++    /// while reports wait and the unheard one only for a host that hasn't
++    /// asked for keys, and keeps Fn+Q, W and E only while a computer
+     /// takes them: else they play the device's own music.
+     fn sync_watches(&mut self, cx: &mut Cx) {
+         cx.takes_media_keys(self.s.live());
+@@ -620,6 +628,15 @@ impl App {
+             }
+             _ => {}
+         }
++        let unheard = self.s.bt.as_ref().is_some_and(|b| b.unheard());
++        match (unheard, self.unheard) {
++            (true, None) => self.unheard = Some(cx.after(UNHEARD_MS)),
++            (false, Some(t)) => {
++                cx.cancel(t);
++                self.unheard = None;
++            }
++            _ => {}
++        }
+         let mut want: Vec<RawFd> = self
+             .s
+             .bt
+@@ -859,6 +876,14 @@ impl Page for App {
+             self.sync_watches(cx);
+             return;
+         }
++        if self.unheard == Some(timer) {
++            self.unheard = None;
++            if let Some(bt) = &mut self.s.bt {
++                bt.nudge();
++            }
++            self.sync_watches(cx);
++            return;
++        }
+         self.with_top(cx, |t, s, cx| t.timer(s, timer, cx));
+     }
+ 
+diff --git a/crates/gh0st-keyboard/src/link/ble.rs b/crates/gh0st-keyboard/src/link/ble.rs
+index 8407884..a1fe8aa 100644
+--- a/crates/gh0st-keyboard/src/link/ble.rs
++++ b/crates/gh0st-keyboard/src/link/ble.rs
+@@ -39,6 +39,10 @@ const REJECTED: &str = "org.bluez.Error.Rejected";
+ pub const PAIR_SECS: u16 = 180;
+ pub const RECONNECT_SECS: u16 = 120;
+ 
++/// Tries at a host that doesn't ask for keys, and the one that lets it go.
++const NUDGES: u8 = 3;
++const DROPPED: u8 = 2;
++
+ /// What the advert is for.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Advert {
+@@ -78,6 +82,12 @@ pub struct Ble {
+     /// Settings) come and go without touching the keyboard.
+     hosts: Vec<String>,
+     listening: bool,
++    /// Hosts that have asked for key reports since the services went up.
++    /// BlueZ remembers that while a host is away, and says nothing when it
++    /// comes back.
++    heard: Vec<String>,
++    /// What was tried for a host that hasn't asked. See [`Ble::nudge`].
++    nudges: u8,
+     /// The host asked for the boot protocol.
+     boot: bool,
+     dead: bool,
+@@ -108,6 +118,8 @@ impl Ble {
+             devices: Vec::new(),
+             hosts: Vec::new(),
+             listening: false,
++            heard: Vec::new(),
++            nudges: 0,
+             boot: false,
+             dead: false,
+         };
+@@ -171,6 +183,48 @@ impl Ble {
+         self.listening
+     }
+ 
++    /// A bonded host is connected and has never asked for key reports.
++    /// Normal for the first seconds. After that its map of our services is
++    /// stale: BlueZ's own services can move when it restarts, and a phone
++    /// then misses the word that ours did.
++    pub fn unheard(&self) -> bool {
++        let deaf = |p: &str| {
++            !self.heard.iter().any(|h| h == p)
++                && self.devices.iter().any(|d| d.path == p && d.paired)
++        };
++        self.registered
++            && !self.pairing
++            && !self.listening
++            && self.nudges < NUDGES
++            && self.connected().is_some_and(deaf)
++    }
++
++    /// The next try at a host that hasn't asked for keys. First the services
++    /// go down and up: they get new places, the host is told and reads them
++    /// afresh. A phone's keyboard side can sleep through that too, so next
++    /// the host is let go, to come back to the advert. Then the services
++    /// once more, and no further.
++    pub fn nudge(&mut self) {
++        self.nudges += 1;
++        if self.nudges == DROPPED {
++            if let Some(host) = self.connected().map(String::from) {
++                self.want = Advert::Reconnect;
++                self.disconnect(&host);
++            }
++            return;
++        }
++        let Some(adapter) = self.adapter.clone() else {
++            return;
++        };
++        self.heard.clear();
++        self.boot = false;
++        self.tree
++            .set(gatt::MODE, CHAR, "Value", Value::Bytes(vec![1]));
++        self.unregister_app(&adapter);
++        self.register_app(&adapter);
++        self.flush();
++    }
++
+     /// The advert asked for: it runs once the adapter is on and no host
+     /// is connected.
+     pub fn wanted(&self) -> Advert {
+@@ -309,12 +363,23 @@ impl Ble {
+         let default = Message::call(BLUEZ, "/org/bluez", AGENT_MANAGER, "RequestDefaultAgent")
+             .arg(Value::path(AGENT));
+         self.call(default, Call::Quiet);
++        self.register_app(adapter);
++    }
++
++    fn register_app(&mut self, adapter: &str) {
+         let app = Message::call(BLUEZ, adapter, GATT_MANAGER, "RegisterApplication")
+             .arg(Value::path(gatt::ROOT))
+             .arg(Value::props::<&str>([]));
+         self.call(app, Call::App);
+     }
+ 
++    fn unregister_app(&mut self, adapter: &str) {
++        let m = Message::call(BLUEZ, adapter, GATT_MANAGER, "UnregisterApplication")
++            .arg(Value::path(gatt::ROOT));
++        self.call(m, Call::Quiet);
++        self.registered = false;
++    }
++
+     fn signal(&mut self, m: &Message, out: &mut Vec<Event>) {
+         let path = m.path.as_deref().unwrap_or("");
+         match (m.interface.as_deref(), m.member.as_deref()) {
+@@ -360,6 +425,7 @@ impl Ble {
+                 if gone(DEVICE) {
+                     let was = self.devices.iter().any(|d| d.path == path && d.connected);
+                     self.devices.retain(|d| d.path != path);
++                    self.heard.retain(|h| h != path);
+                     if was {
+                         self.went(path.to_string(), out);
+                     }
+@@ -399,6 +465,9 @@ impl Ble {
+         if after.paired && !before.paired && self.pairing {
+             out.push(Event::Paired(path.to_string()));
+         }
++        if !after.paired {
++            self.heard.retain(|h| h != path);
++        }
+         if after.connected && !before.connected {
+             out.push(Event::Connected(path.to_string()));
+             self.sync();
+@@ -416,6 +485,10 @@ impl Ble {
+             self.listening = false;
+             out.push(Event::Listening(false));
+         }
++        // A host that left by itself starts afresh when it comes back.
++        if self.connected().is_none() && self.nudges != DROPPED {
++            self.nudges = 0;
++        }
+         out.push(Event::Disconnected(path));
+         self.sync();
+     }
+@@ -467,7 +540,11 @@ impl Ble {
+             }
+             (CHAR, "StartNotify") | (CHAR, "StopNotify") => {
+                 let on = member == "StartNotify";
+-                if (path == gatt::KEYBOARD || path == gatt::BOOT_IN) && self.listening != on {
++                let keys = path == gatt::KEYBOARD || path == gatt::BOOT_IN;
++                if keys && on {
++                    self.hear();
++                }
++                if keys && self.listening != on {
+                     self.listening = on;
+                     out.push(Event::Listening(on));
+                 }
+@@ -493,6 +570,16 @@ impl Ble {
+         }
+     }
+ 
++    /// BlueZ doesn't say which host asked, so every connected one counts.
++    fn hear(&mut self) {
++        self.nudges = 0;
++        for d in self.devices.iter().filter(|d| d.connected) {
++            if !self.heard.contains(&d.path) {
++                self.heard.push(d.path.clone());
++            }
++        }
++    }
++
+     fn wrote(&mut self, path: &str, value: &[u8], out: &mut Vec<Event>) {
+         let Some(&first) = value.first() else { return };
+         match path {
+@@ -738,14 +825,11 @@ impl Ble {
+         self.pair(false);
+         self.want = Advert::Off;
+         self.sync();
+-        let m = Message::call(BLUEZ, &adapter, GATT_MANAGER, "UnregisterApplication")
+-            .arg(Value::path(gatt::ROOT));
+-        self.call(m, Call::Quiet);
++        self.unregister_app(&adapter);
+         let m = Message::call(BLUEZ, "/org/bluez", AGENT_MANAGER, "UnregisterAgent")
+             .arg(Value::path(AGENT))
+             .flags(NO_REPLY);
+         self.send_msg(m);
+-        self.registered = false;
+         self.flush();
+     }
+ }
+diff --git a/crates/gh0st-keyboard/src/link/fake.rs b/crates/gh0st-keyboard/src/link/fake.rs
+index 162b636..4b166b8 100644
+--- a/crates/gh0st-keyboard/src/link/fake.rs
++++ b/crates/gh0st-keyboard/src/link/fake.rs
+@@ -15,6 +15,7 @@ pub struct Log {
+     pub sent: Vec<Report>,
+     pub answers: Vec<bool>,
+     pub disconnects: Vec<String>,
++    pub nudges: usize,
+ }
+ 
+ pub type SharedLog = Rc<RefCell<Log>>;
+@@ -27,6 +28,7 @@ pub struct FakeBt {
+     pub devices: Vec<Device>,
+     pub connected: Option<String>,
+     pub listening: bool,
++    pub unheard: bool,
+     pub wanted: Option<Advert>,
+     pub asking: Option<Ask>,
+     pub pairing: bool,
+@@ -87,6 +89,13 @@ impl Bluetooth for FakeBt {
+     fn listening(&self) -> bool {
+         self.listening
+     }
++    fn unheard(&self) -> bool {
++        self.unheard
++    }
++    fn nudge(&mut self) {
++        self.log.borrow_mut().nudges += 1;
++        self.unheard = false;
++    }
+     fn known(&self) -> bool {
+         true
+     }
+diff --git a/crates/gh0st-keyboard/src/link/mod.rs b/crates/gh0st-keyboard/src/link/mod.rs
+index 4fa6e2e..8f70fda 100644
+--- a/crates/gh0st-keyboard/src/link/mod.rs
++++ b/crates/gh0st-keyboard/src/link/mod.rs
+@@ -85,6 +85,10 @@ pub trait Bluetooth {
+     /// The host connected now, among those given to `set_hosts`.
+     fn connected(&self) -> Option<&str>;
+     fn listening(&self) -> bool;
++    /// The connected host has never asked for key reports.
++    fn unheard(&self) -> bool;
++    /// The next try at getting it to ask.
++    fn nudge(&mut self);
+     /// BlueZ has answered: the adapter and its power are known.
+     fn known(&self) -> bool;
+     fn set_hosts(&mut self, paths: Vec<String>);
+@@ -127,6 +131,12 @@ impl Bluetooth for ble::Ble {
+     fn listening(&self) -> bool {
+         ble::Ble::listening(self)
+     }
++    fn unheard(&self) -> bool {
++        ble::Ble::unheard(self)
++    }
++    fn nudge(&mut self) {
++        ble::Ble::nudge(self)
++    }
+     fn known(&self) -> bool {
+         ble::Ble::known(self)
+     }
+diff --git a/crates/gh0st-keyboard/tests/ble.rs b/crates/gh0st-keyboard/tests/ble.rs
+index 849d081..777f704 100644
+--- a/crates/gh0st-keyboard/tests/ble.rs
++++ b/crates/gh0st-keyboard/tests/ble.rs
+@@ -240,6 +240,80 @@ fn a_host_connects_listens_and_gets_reports() {
+     assert_eq!(fake.calls("RegisterAdvertisement").len(), 2);
+ }
+ 
++#[test]
++fn a_host_that_never_asks_is_nudged_three_times() {
++    let (mut ble, mut fake) = ready();
++    assert!(!ble.unheard(), "nobody is connected");
++    let offer = [
++        format!("UnregisterApplication {ADAPTER}"),
++        format!("RegisterApplication {ADAPTER}"),
++    ];
++    fake.device(PHONE, vec![("Connected", Value::Bool(true))]);
++    pump(&mut ble, &mut fake);
++    // The battery alone is what a phone with a stale map asks for.
++    fake.call(gatt::LEVEL, CHAR, "StartNotify", vec![]);
++    pump(&mut ble, &mut fake);
++    assert!(ble.unheard());
++    fake.log.clear();
++    ble.nudge();
++    let events = pump(&mut ble, &mut fake);
++    assert!(events.contains(&Event::Ready), "{events:?}");
++    assert_eq!(fake.log, offer, "the services go down and up");
++    assert!(ble.unheard());
++    fake.log.clear();
++    ble.nudge();
++    pump(&mut ble, &mut fake);
++    assert_eq!(fake.calls("Disconnect"), [PHONE]);
++    assert_eq!(fake.calls("RegisterAdvertisement").len(), 1, "to come back");
++    assert!(!ble.unheard(), "nobody is connected");
++    fake.device(PHONE, vec![("Connected", Value::Bool(true))]);
++    pump(&mut ble, &mut fake);
++    assert!(ble.unheard());
++    fake.log.clear();
++    ble.nudge();
++    pump(&mut ble, &mut fake);
++    assert_eq!(fake.log, offer);
++    assert!(!ble.unheard(), "no further");
++    // It leaves and comes back by itself: that starts afresh.
++    fake.device(PHONE, vec![("Connected", Value::Bool(false))]);
++    fake.device(PHONE, vec![("Connected", Value::Bool(true))]);
++    pump(&mut ble, &mut fake);
++    assert!(ble.unheard());
++}
++
++#[test]
++fn a_host_that_asked_once_is_heard_when_it_comes_back() {
++    let (mut ble, mut fake) = ready();
++    fake.device(PHONE, vec![("Connected", Value::Bool(true))]);
++    fake.call(gatt::KEYBOARD, CHAR, "StartNotify", vec![]);
++    pump(&mut ble, &mut fake);
++    assert!(!ble.unheard());
++    // BlueZ kept the subscription and doesn't call StartNotify again.
++    fake.device(PHONE, vec![("Connected", Value::Bool(false))]);
++    fake.device(PHONE, vec![("Connected", Value::Bool(true))]);
++    pump(&mut ble, &mut fake);
++    assert!(!ble.unheard());
++    // Unpaired and paired again, it starts afresh.
++    fake.device(PHONE, vec![("Paired", Value::Bool(false))]);
++    pump(&mut ble, &mut fake);
++    assert!(!ble.unheard(), "not while it has no bond");
++    fake.device(PHONE, vec![("Paired", Value::Bool(true))]);
++    pump(&mut ble, &mut fake);
++    assert!(ble.unheard());
++}
++
++#[test]
++fn pairing_is_left_alone() {
++    let (mut ble, mut fake) = ready();
++    ble.pair(true);
++    fake.device(PHONE, vec![("Connected", Value::Bool(true))]);
++    pump(&mut ble, &mut fake);
++    assert!(!ble.unheard());
++    ble.pair(false);
++    pump(&mut ble, &mut fake);
++    assert!(ble.unheard());
++}
++
+ #[test]
+ fn the_host_sets_the_lights_and_the_protocol() {
+     let (mut ble, mut fake) = ready();
+diff --git a/crates/gh0st-keyboard/tests/pages.rs b/crates/gh0st-keyboard/tests/pages.rs
+index 96267eb..6d7b51b 100644
+--- a/crates/gh0st-keyboard/tests/pages.rs
++++ b/crates/gh0st-keyboard/tests/pages.rs
+@@ -150,6 +150,22 @@ fn typing_wakes_nothing_while_idle() {
+     assert!(wakes <= 3, "the clock's minute, nothing else: {wakes}");
+ }
+ 
++#[test]
++fn a_host_that_never_asks_for_keys_gets_a_nudge() {
++    let mut bt = FakeBt::new().host(PC, "Host", "computer", true);
++    bt.unheard = true;
++    let log = bt.log.clone();
++    let cable = Box::new(FakeCable::new(UsbState::Off));
++    let mut d = Driver::new(App::with(Box::new(bt), cable, dir("unheard")));
++    d.wait(9_000);
++    assert_eq!(log.borrow().nudges, 0, "a phone takes a few seconds");
++    d.wait(2_000);
++    assert_eq!(log.borrow().nudges, 1);
++    let wakes = d.idle_wakes(120_000);
++    assert_eq!(log.borrow().nudges, 1);
++    assert!(wakes <= 3, "the timer ran once: {wakes}");
++}
++
+ #[test]
+ fn the_mouse_moves_only_while_held() {
+     let (mut d, log) = session("mouse", PC, MOUSE);
+diff --git a/docs/keyboard.md b/docs/keyboard.md
+index efc24ea..f640e6d 100644
+--- a/docs/keyboard.md
++++ b/docs/keyboard.md
+@@ -85,6 +85,14 @@ HID over GATT through BlueZ, on the system bus as the user. No root.
+ - A computer comes back by itself when the keyboard advertises. A phone
+   waits for a tap on the keyboard in its Bluetooth settings, and the
+   waiting screen says so.
++- A phone remembers where the keyboard's services sit. They can move when
++  BlueZ restarts, and a phone that misses the notice connects but never asks
++  for keys. The app gives a paired host 10 seconds to ask. Then it registers
++  its services again, and the phone reads them afresh. If that isn't enough
++  in 10 seconds more, it lets the host go and advertises for it to come
++  back, and registers once more if it must. Then it stops trying.
++- BlueZ keeps a host's request while it is away and doesn't repeat it, so
++  the app remembers which hosts have asked.
+ - An iPhone uses the mouse only with AssistiveTouch on.
+ - One host types at a time. Picking another lets go of the first.
+ - Devices paired in Settings, such as headphones, are not hosts: the app
+-- 
+2.56.1
+

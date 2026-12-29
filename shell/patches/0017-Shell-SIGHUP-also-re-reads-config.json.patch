@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:45:36 +0100
+Subject: [PATCH] Shell: SIGHUP also re-reads config.json
+
+SIGHUP only rescanned the apps. A tool that changes dark time, the lock or Wi-Fi in the dark from outside the shell had to wait until an app closed before the shell saw it.
+
+(cherry picked from upstream therezor/CardPuterZeroOS commit 3866a5a171b2a5b3bc700cf31766e26deca3fc4e)
+---
+ crates/gh0st-shell/src/run.rs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index b322b21..1847602 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -2346,7 +2346,12 @@ impl Shell {
+                 for sig in self.signals.drain() {
+                     match sig {
+                         libc::SIGCHLD => self.reap(),
+-                        libc::SIGHUP => self.rescan(),
++                        // `pkill -HUP gh0st`: read config.json again (dark time,
++                        // lock, Wi-Fi in the dark) and the apps.
++                        libc::SIGHUP => {
++                            self.reload_config();
++                            self.rescan();
++                        }
+                         // `pkill -USR1 gh0st`: a screenshot without a key,
+                         // for checking the panel over SSH.
+                         libc::SIGUSR1 => {
+-- 
+2.56.1
+

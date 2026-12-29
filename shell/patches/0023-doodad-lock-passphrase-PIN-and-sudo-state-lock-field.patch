@@ -1,0 +1,1258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:28:35 -0800
+Subject: [PATCH] doodad-lock: passphrase, PIN and sudo state; lock field says
+ what it asks
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ Cargo.lock                             |  12 +
+ Cargo.toml                             |   1 +
+ crates/doodad-lock/Cargo.toml          |  15 +
+ crates/doodad-lock/src/lib.rs          |   9 +
+ crates/doodad-lock/src/seal.rs         | 363 +++++++++++++++++
+ crates/doodad-lock/src/state.rs        | 538 +++++++++++++++++++++++++
+ crates/gh0st-shell/examples/mockups.rs |  60 ++-
+ crates/gh0st-shell/src/lock.rs         |  42 +-
+ crates/gh0st-shell/src/run.rs          |  14 +-
+ crates/gh0st-ui/examples/updates.rs    |   1 +
+ crates/gh0st-ui/src/widgets.rs         |   4 +-
+ 11 files changed, 1052 insertions(+), 7 deletions(-)
+ create mode 100644 crates/doodad-lock/Cargo.toml
+ create mode 100644 crates/doodad-lock/src/lib.rs
+ create mode 100644 crates/doodad-lock/src/seal.rs
+ create mode 100644 crates/doodad-lock/src/state.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index ba63b87..ef84a94 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -208,6 +208,18 @@ dependencies = [
+  "ctutils",
+ ]
+ 
++[[package]]
++name = "doodad-lock"
++version = "0.1.0"
++dependencies = [
++ "argon2",
++ "chacha20poly1305",
++ "gh0st-core",
++ "gh0st-keyringd",
++ "libc",
++ "zeroize",
++]
++
+ [[package]]
+ name = "euclid"
+ version = "0.22.14"
+diff --git a/Cargo.toml b/Cargo.toml
+index 0b4670a..9e62e67 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -22,6 +22,7 @@ members = [
+     "crates/gh0st-keyboard",
+     "crates/gh0st-desktop",
+     "crates/gh0st-wayland",
++    "crates/doodad-lock",
+ ]
+ 
+ [workspace.package]
+diff --git a/crates/doodad-lock/Cargo.toml b/crates/doodad-lock/Cargo.toml
+new file mode 100644
+index 0000000..b2f9369
+--- /dev/null
++++ b/crates/doodad-lock/Cargo.toml
+@@ -0,0 +1,15 @@
++[package]
++name = "doodad-lock"
++version = "0.1.0"
++edition.workspace = true
++rust-version.workspace = true
++license.workspace = true
++description = "doodad's unlock: the passphrase, the PIN, fscrypt, and sudo while unlocked"
++
++[dependencies]
++gh0st-core.workspace = true
++gh0st-keyringd.workspace = true
++libc.workspace = true
++argon2.workspace = true
++chacha20poly1305.workspace = true
++zeroize.workspace = true
+diff --git a/crates/doodad-lock/src/lib.rs b/crates/doodad-lock/src/lib.rs
+new file mode 100644
+index 0000000..156ec6e
+--- /dev/null
++++ b/crates/doodad-lock/src/lib.rs
+@@ -0,0 +1,9 @@
++//! `doodad-lock`: the unlock for doodad. A long passphrase at the first
++//! unlock after a restart opens the encrypted folders (fscrypt) and the
++//! PIN; the PIN unlocks after that; sudo is free while unlocked.
++//! `docs/doodad/PLANS.md` in the cardputer repo has the design.
++
++#![cfg_attr(not(test), deny(clippy::unwrap_used))]
++
++pub mod seal;
++pub mod state;
+diff --git a/crates/doodad-lock/src/seal.rs b/crates/doodad-lock/src/seal.rs
+new file mode 100644
+index 0000000..ea7eb0e
+--- /dev/null
++++ b/crates/doodad-lock/src/seal.rs
+@@ -0,0 +1,363 @@
++//! The two files `doodad-lock` keeps, both root only.
++//!
++//! The master file: Argon2id of the passphrase wraps 96 random bytes, the
++//! fscrypt key (64) and a seal key (32), with XChaCha20-Poly1305.
++//!
++//! ```text
++//! magic "DOODADK1" | argon2id m t p (u32 le) | salt[16] | nonce[24] | wrapped[96 + 16]
++//! ```
++//!
++//! The PIN file: the PIN's own Argon2id hash and its salt, sealed under the
++//! seal key. A stolen card holds nothing to guess the PIN against: the seal
++//! key only comes out of the master file with the passphrase.
++//!
++//! ```text
++//! magic "DOODADP1" | nonce[24] | sealed[16 salt + 32 hash + 16]
++//! ```
++//!
++//! Each file's header is the AEAD's associated data, so no field can be
++//! swapped without the tag failing.
++
++use chacha20poly1305::aead::{Aead, KeyInit, Payload};
++use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
++use gh0st_keyringd::secure::{Locked, random_array};
++use zeroize::{Zeroize, Zeroizing};
++
++const MASTER_MAGIC: &[u8; 8] = b"DOODADK1";
++const PIN_MAGIC: &[u8; 8] = b"DOODADP1";
++const MASTER_AD: usize = 8 + 12 + 16;
++const FS_KEY: usize = 64;
++const SEAL_KEY: usize = 32;
++const KEYS: usize = FS_KEY + SEAL_KEY;
++const MASTER_LEN: usize = MASTER_AD + 24 + KEYS + 16;
++const PIN_BODY: usize = 16 + 32;
++const PIN_LEN: usize = 8 + 24 + PIN_BODY + 16;
++
++/// The shortest passphrase `doodad-lock` takes, and one more than the
++/// longest PIN, so what was typed says which it is.
++pub const PASSPHRASE_MIN: usize = 12;
++pub const PIN_MIN: usize = 4;
++pub const PIN_MAX: usize = 10;
++
++/// Argon2id costs. Memory in KiB.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Cost {
++    pub m: u32,
++    pub t: u32,
++    pub p: u32,
++}
++
++impl Cost {
++    /// About 1.5 s on the CM0, once a boot. The card can be guessed at
++    /// offline, so each guess should cost a PC real memory and time.
++    pub const MASTER: Cost = Cost {
++        m: 64 * 1024,
++        t: 3,
++        p: 1,
++    };
++    /// The PIN hash never leaves the seal, so it only has to keep the PIN
++    /// out of memory in clear.
++    pub const PIN: Cost = Cost {
++        m: 4 * 1024,
++        t: 1,
++        p: 1,
++    };
++    /// Fast enough for tests.
++    pub const TEST: Cost = Cost { m: 64, t: 1, p: 1 };
++
++    /// A hostile file must not make us allocate gigabytes or spin.
++    fn sane(self) -> bool {
++        (8..=256 * 1024).contains(&self.m)
++            && (1..=16).contains(&self.t)
++            && (1..=4).contains(&self.p)
++    }
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum Error {
++    /// The passphrase does not open it.
++    Wrong,
++    /// Not ours, or damaged.
++    Corrupt,
++}
++
++/// What the master file holds, on locked pages.
++pub struct Keys {
++    pub fs: Locked,
++    pub seal: Locked,
++}
++
++fn cipher(key: &[u8]) -> XChaCha20Poly1305 {
++    let mut k = Zeroizing::new([0u8; 32]);
++    k.copy_from_slice(key);
++    XChaCha20Poly1305::new(&Key::from(*k))
++}
++
++fn xnonce(n: &[u8]) -> XNonce {
++    let mut a = [0u8; 24];
++    a.copy_from_slice(n);
++    XNonce::from(a)
++}
++
++fn argon(secret: &[u8], salt: &[u8; 16], cost: Cost) -> Result<Zeroizing<[u8; 32]>, Error> {
++    if !cost.sane() {
++        return Err(Error::Corrupt);
++    }
++    let params =
++        argon2::Params::new(cost.m, cost.t, cost.p, Some(32)).map_err(|_| Error::Corrupt)?;
++    let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
++    let mut out = Zeroizing::new([0u8; 32]);
++    a.hash_password_into(secret, salt, &mut *out)
++        .map_err(|_| Error::Corrupt)?;
++    Ok(out)
++}
++
++fn header(cost: Cost, salt: &[u8; 16]) -> Vec<u8> {
++    let mut h = Vec::with_capacity(MASTER_AD);
++    h.extend_from_slice(MASTER_MAGIC);
++    for n in [cost.m, cost.t, cost.p] {
++        h.extend_from_slice(&n.to_le_bytes());
++    }
++    h.extend_from_slice(salt);
++    h
++}
++
++fn wrap(keys: &[u8], passphrase: &[u8], cost: Cost) -> Result<Vec<u8>, Error> {
++    let salt: [u8; 16] = random_array();
++    let nonce: [u8; 24] = random_array();
++    let kek = argon(passphrase, &salt, cost)?;
++    let ad = header(cost, &salt);
++    let aead = cipher(&*kek);
++    let sealed = aead
++        .encrypt(&xnonce(&nonce), Payload { msg: keys, aad: &ad })
++        .map_err(|_| Error::Corrupt)?;
++    let mut out = ad;
++    out.extend_from_slice(&nonce);
++    out.extend_from_slice(&sealed);
++    Ok(out)
++}
++
++/// A new master file for `passphrase`, and the keys it holds.
++pub fn create(passphrase: &[u8], cost: Cost) -> Result<(Vec<u8>, Keys), Error> {
++    let mut keys: [u8; KEYS] = random_array();
++    let file = wrap(&keys, passphrase, cost);
++    let out = Keys {
++        fs: Locked::new(&keys[..FS_KEY]),
++        seal: Locked::new(&keys[FS_KEY..]),
++    };
++    keys.zeroize();
++    Ok((file?, out))
++}
++
++/// The keys in a master file, if `passphrase` opens it.
++pub fn open(file: &[u8], passphrase: &[u8]) -> Result<Keys, Error> {
++    if file.len() != MASTER_LEN || &file[..8] != MASTER_MAGIC {
++        return Err(Error::Corrupt);
++    }
++    let n = |i: usize| u32::from_le_bytes(file[8 + 4 * i..12 + 4 * i].try_into().unwrap_or([0; 4]));
++    let cost = Cost {
++        m: n(0),
++        t: n(1),
++        p: n(2),
++    };
++    let salt: [u8; 16] = file[20..36].try_into().map_err(|_| Error::Corrupt)?;
++    let nonce = &file[MASTER_AD..MASTER_AD + 24];
++    let kek = argon(passphrase, &salt, cost)?;
++    let aead = cipher(&*kek);
++    let mut keys = aead
++        .decrypt(
++            &xnonce(nonce),
++            Payload {
++                msg: &file[MASTER_AD + 24..],
++                aad: &file[..MASTER_AD],
++            },
++        )
++        .map_err(|_| Error::Wrong)?;
++    if keys.len() != KEYS {
++        keys.zeroize();
++        return Err(Error::Corrupt);
++    }
++    let out = Keys {
++        fs: Locked::new(&keys[..FS_KEY]),
++        seal: Locked::new(&keys[FS_KEY..]),
++    };
++    keys.zeroize();
++    Ok(out)
++}
++
++/// The same keys under a new passphrase: the encrypted folders and the PIN
++/// stay as they are.
++pub fn rewrap(file: &[u8], current: &[u8], new: &[u8], cost: Cost) -> Result<Vec<u8>, Error> {
++    let keys = open(file, current)?;
++    let mut both = Zeroizing::new(Vec::with_capacity(KEYS));
++    both.extend_from_slice(keys.fs.bytes());
++    both.extend_from_slice(keys.seal.bytes());
++    wrap(&both, new, cost)
++}
++
++/// A PIN as `doodad-lock` holds it: a salt and the hash, never the PIN.
++pub struct Pin {
++    salt: [u8; 16],
++    hash: Locked,
++}
++
++impl Pin {
++    pub fn new(pin: &[u8], cost: Cost) -> Result<Pin, Error> {
++        let salt: [u8; 16] = random_array();
++        let hash = argon(pin, &salt, cost)?;
++        Ok(Pin {
++            salt,
++            hash: Locked::new(&*hash),
++        })
++    }
++
++    /// Whether `typed` is the PIN, in time that does not depend on where
++    /// they differ.
++    pub fn matches(&self, typed: &[u8], cost: Cost) -> bool {
++        let Ok(h) = argon(typed, &self.salt, cost) else {
++            return false;
++        };
++        let mut diff = 0u8;
++        for (a, b) in h.iter().zip(self.hash.bytes()) {
++            diff |= a ^ b;
++        }
++        diff == 0
++    }
++
++    pub fn seal(&self, seal_key: &Locked) -> Result<Vec<u8>, Error> {
++        let nonce: [u8; 24] = random_array();
++        let mut body = Zeroizing::new(Vec::with_capacity(PIN_BODY));
++        body.extend_from_slice(&self.salt);
++        body.extend_from_slice(self.hash.bytes());
++        let aead = cipher(seal_key.bytes());
++        let sealed = aead
++            .encrypt(
++                &xnonce(&nonce),
++                Payload {
++                    msg: &body,
++                    aad: PIN_MAGIC,
++                },
++            )
++            .map_err(|_| Error::Corrupt)?;
++        let mut out = PIN_MAGIC.to_vec();
++        out.extend_from_slice(&nonce);
++        out.extend_from_slice(&sealed);
++        Ok(out)
++    }
++
++    pub fn unseal(file: &[u8], seal_key: &Locked) -> Result<Pin, Error> {
++        if file.len() != PIN_LEN || &file[..8] != PIN_MAGIC {
++            return Err(Error::Corrupt);
++        }
++        let aead = cipher(seal_key.bytes());
++        let mut body = aead
++            .decrypt(
++                &xnonce(&file[8..32]),
++                Payload {
++                    msg: &file[32..],
++                    aad: PIN_MAGIC,
++                },
++            )
++            .map_err(|_| Error::Corrupt)?;
++        if body.len() != PIN_BODY {
++            body.zeroize();
++            return Err(Error::Corrupt);
++        }
++        let mut salt = [0u8; 16];
++        salt.copy_from_slice(&body[..16]);
++        let pin = Pin {
++            salt,
++            hash: Locked::new(&body[16..]),
++        };
++        body.zeroize();
++        Ok(pin)
++    }
++}
++
++/// What a PIN may be: 4 to 10 characters, so it is never mistaken for the
++/// passphrase.
++pub fn pin_ok(pin: &[u8]) -> bool {
++    let n = chars(pin);
++    (PIN_MIN..=PIN_MAX).contains(&n)
++}
++
++pub fn passphrase_ok(p: &[u8]) -> bool {
++    chars(p) >= PASSPHRASE_MIN
++}
++
++/// Characters, not bytes: "é" is one key press.
++pub fn chars(b: &[u8]) -> usize {
++    std::str::from_utf8(b).map_or(b.len(), |s| s.chars().count())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const C: Cost = Cost::TEST;
++
++    #[test]
++    fn the_passphrase_opens_the_master_file_and_nothing_else_does() {
++        let (file, keys) = create(b"correct horse battery", C).unwrap();
++        assert_eq!(file.len(), MASTER_LEN);
++        let again = open(&file, b"correct horse battery").unwrap();
++        assert_eq!(again.fs.bytes(), keys.fs.bytes());
++        assert_eq!(again.seal.bytes(), keys.seal.bytes());
++        assert_eq!(open(&file, b"correct horse batterY").err(), Some(Error::Wrong));
++    }
++
++    #[test]
++    fn a_new_passphrase_keeps_the_keys() {
++        let (file, keys) = create(b"first passphrase", C).unwrap();
++        let file2 = rewrap(&file, b"first passphrase", b"second passphrase", C).unwrap();
++        assert_eq!(open(&file2, b"first passphrase").err(), Some(Error::Wrong));
++        let k = open(&file2, b"second passphrase").unwrap();
++        assert_eq!(k.fs.bytes(), keys.fs.bytes(), "the folders stay readable");
++        assert_eq!(
++            rewrap(&file, b"not it at all", b"x", C).err(),
++            Some(Error::Wrong)
++        );
++    }
++
++    #[test]
++    fn a_changed_header_fails_the_tag() {
++        let (mut file, _) = create(b"some passphrase", C).unwrap();
++        // Same costs, salt one bit off.
++        file[20] ^= 1;
++        assert_eq!(open(&file, b"some passphrase").err(), Some(Error::Wrong));
++    }
++
++    #[test]
++    fn a_hostile_cost_is_refused_before_any_work() {
++        let (mut file, _) = create(b"some passphrase", C).unwrap();
++        file[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
++        assert_eq!(open(&file, b"some passphrase").err(), Some(Error::Corrupt));
++        assert_eq!(open(&file[..10], b"x").err(), Some(Error::Corrupt));
++    }
++
++    #[test]
++    fn the_pin_survives_its_seal_and_only_the_seal_key_opens_it() {
++        let (_, keys) = create(b"some passphrase", C).unwrap();
++        let pin = Pin::new(b"4821", C).unwrap();
++        let sealed = pin.seal(&keys.seal).unwrap();
++        assert_eq!(sealed.len(), PIN_LEN);
++        assert!(!sealed.windows(4).any(|w| w == b"4821"));
++        let back = Pin::unseal(&sealed, &keys.seal).unwrap();
++        assert!(back.matches(b"4821", C));
++        assert!(!back.matches(b"4822", C));
++        let (_, other) = create(b"other passphrase", C).unwrap();
++        assert_eq!(Pin::unseal(&sealed, &other.seal).err(), Some(Error::Corrupt));
++    }
++
++    #[test]
++    fn pins_and_passphrases_never_overlap() {
++        assert!(pin_ok(b"1234"));
++        assert!(pin_ok(b"0123456789"));
++        assert!(!pin_ok(b"123"));
++        assert!(!pin_ok(b"01234567890"));
++        assert!(!passphrase_ok(b"0123456789"));
++        assert!(passphrase_ok(b"tide lamp ok"));
++        assert!(PIN_MAX < PASSPHRASE_MIN);
++        assert_eq!(chars("éééé".as_bytes()), 4);
++    }
++}
+diff --git a/crates/doodad-lock/src/state.rs b/crates/doodad-lock/src/state.rs
+new file mode 100644
+index 0000000..3937f9a
+--- /dev/null
++++ b/crates/doodad-lock/src/state.rs
+@@ -0,0 +1,538 @@
++//! What `doodad-lock` knows and decides, with no I/O of its own: the files,
++//! the filesystem key and the process table come through [`Sys`], so the
++//! rules are tested on any machine.
++//!
++//! - The passphrase opens the master file: the first one a boot also puts
++//!   the fscrypt key in and unseals the PIN.
++//! - The PIN works only after that, and 5 wrong ones forget it until the
++//!   passphrase is typed again.
++//! - Unlocked, sudo is free. Locked, it is free only for processes that
++//!   descend from one that ran in an app when the lock came, so a capture
++//!   keeps going in a pocket while nothing new (SSH, a new app) gets root
++//!   without the PIN or passphrase.
++
++use gh0st_core::password::lock_wait;
++use zeroize::Zeroizing;
++
++use crate::seal::{self, Cost, Error, Keys, Pin, PIN_MAX};
++
++/// Wrong PINs before the PIN is forgotten.
++pub const PIN_TRIES: u32 = 5;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum File {
++    Master,
++    Pin,
++}
++
++/// A process as the lock remembers it: a pid alone could be reused.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub struct Proc {
++    pub pid: i32,
++    pub start: u64,
++}
++
++pub trait Sys {
++    fn read(&self, f: File) -> Option<Vec<u8>>;
++    fn write(&mut self, f: File, data: &[u8]) -> std::io::Result<()>;
++    fn remove(&mut self, f: File) -> std::io::Result<()>;
++    /// Puts the fscrypt key in. Err says why.
++    fn add_fs_key(&mut self, key: &[u8]) -> Result<(), String>;
++    /// Every process in an app's cgroup now.
++    fn app_procs(&self) -> Vec<Proc>;
++    /// A process and its parent, or None once it is gone.
++    fn proc(&self, pid: i32) -> Option<(Proc, i32)>;
++    /// Seconds since boot.
++    fn now(&self) -> u64;
++    /// The flags in /run others read: the key is in, the device is open.
++    fn mark(&mut self, sealed_open: bool, unlocked: bool);
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum Answer {
++    /// The passphrase.
++    Right,
++    /// The PIN.
++    RightPin,
++    Wrong,
++    /// That was the last wrong PIN: the passphrase from now.
++    PinOff,
++    /// Too many wrong passphrases: seconds until the next try.
++    Wait(u64),
++    /// It could not check: no master file, damaged, no fs key.
++    Broken(String),
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub enum Why {
++    WrongPassphrase,
++    BadPin,
++    BadPassphrase,
++    NotSetUp,
++    AlreadySetUp,
++    Io(String),
++}
++
++#[derive(Debug, Default, PartialEq, Eq)]
++pub struct Status {
++    pub set_up: bool,
++    /// The fscrypt key is in: the passphrase was typed this boot.
++    pub open: bool,
++    pub unlocked: bool,
++    pub pin_set: bool,
++    /// A PIN is set but forgotten for now: the passphrase until it is typed.
++    pub pin_off: bool,
++}
++
++impl Status {
++    /// What the lock field asks for.
++    pub fn secret(&self) -> &'static str {
++        if !self.set_up {
++            "password"
++        } else if self.open && self.pin_set && !self.pin_off {
++            "pin"
++        } else {
++            "passphrase"
++        }
++    }
++
++    pub fn line(&self) -> String {
++        format!(
++            "secret={} unlocked={} open={} pin={}\n",
++            self.secret(),
++            self.unlocked as u8,
++            self.open as u8,
++            match (self.pin_set, self.pin_off) {
++                (false, _) => "none",
++                (true, true) => "off",
++                (true, false) => "set",
++            }
++        )
++    }
++}
++
++pub struct Lock<S: Sys> {
++    pub sys: S,
++    cost: Cost,
++    pin_cost: Cost,
++    open: bool,
++    unlocked: bool,
++    pin: Option<Pin>,
++    pin_fails: u32,
++    fails: u32,
++    last: u64,
++    grant: Vec<Proc>,
++}
++
++impl<S: Sys> Lock<S> {
++    pub fn new(sys: S, cost: Cost, pin_cost: Cost) -> Self {
++        let mut l = Lock {
++            sys,
++            cost,
++            pin_cost,
++            open: false,
++            unlocked: false,
++            pin: None,
++            pin_fails: 0,
++            fails: 0,
++            last: 0,
++            grant: Vec::new(),
++        };
++        // A restart of the daemon starts locked, PIN forgotten: it fails
++        // towards the passphrase. The fs key may still be in from before.
++        l.sys.mark(false, false);
++        l
++    }
++
++    /// The fs key is in from an earlier run of the daemon this boot.
++    pub fn assume_open(&mut self) {
++        self.open = true;
++        self.sys.mark(true, self.unlocked);
++    }
++
++    pub fn status(&self) -> Status {
++        Status {
++            set_up: self.sys.read(File::Master).is_some(),
++            open: self.open,
++            unlocked: self.unlocked,
++            pin_set: self.sys.read(File::Pin).is_some(),
++            pin_off: self.pin.is_none(),
++        }
++    }
++
++    /// The lock screen's check: right opens the device.
++    pub fn unlock(&mut self, typed: &[u8]) -> Answer {
++        let a = self.check(typed);
++        if matches!(a, Answer::Right | Answer::RightPin) {
++            self.unlocked = true;
++            self.grant.clear();
++            self.sys.mark(self.open, true);
++        }
++        a
++    }
++
++    /// sudo's check while locked: right allows that one command, the
++    /// device stays locked. The passphrase still opens the folders, so a
++    /// remote reboot can be opened from the Mac.
++    pub fn verify(&mut self, typed: &[u8]) -> Answer {
++        self.check(typed)
++    }
++
++    fn check(&mut self, typed: &[u8]) -> Answer {
++        if seal::chars(typed) <= PIN_MAX
++            && let Some(pin) = &self.pin
++        {
++            if pin.matches(typed, self.pin_cost) {
++                self.pin_fails = 0;
++                return Answer::RightPin;
++            }
++            self.pin_fails += 1;
++            if self.pin_fails >= PIN_TRIES {
++                self.pin = None;
++                return Answer::PinOff;
++            }
++            return Answer::Wrong;
++        }
++        let now = self.sys.now();
++        let wait = lock_wait(self.fails, self.last, now);
++        if wait > 0 {
++            return Answer::Wait(wait);
++        }
++        let Some(file) = self.sys.read(File::Master) else {
++            return Answer::Broken("not set up".into());
++        };
++        // Counted before the work, so a crash mid-check still counts it.
++        self.fails += 1;
++        self.last = now;
++        let keys = match seal::open(&file, typed) {
++            Ok(k) => k,
++            Err(Error::Wrong) => return Answer::Wrong,
++            Err(Error::Corrupt) => {
++                self.fails -= 1;
++                return Answer::Broken("master file damaged".into());
++            }
++        };
++        self.fails = 0;
++        if let Err(e) = self.open_with(&keys) {
++            return Answer::Broken(e);
++        }
++        Answer::Right
++    }
++
++    /// The fs key in, once a boot, and the PIN out of its seal.
++    fn open_with(&mut self, keys: &Keys) -> Result<(), String> {
++        if !self.open {
++            self.sys.add_fs_key(keys.fs.bytes())?;
++            self.open = true;
++        }
++        self.pin_fails = 0;
++        self.pin = self
++            .sys
++            .read(File::Pin)
++            .and_then(|f| Pin::unseal(&f, &keys.seal).ok());
++        self.sys.mark(true, self.unlocked);
++        Ok(())
++    }
++
++    /// The device locked: what runs in an app now keeps sudo.
++    pub fn lock(&mut self) {
++        self.grant = if self.unlocked {
++            self.sys.app_procs()
++        } else {
++            // Locked twice: keep the first list, add nothing.
++            std::mem::take(&mut self.grant)
++        };
++        self.unlocked = false;
++        self.sys.mark(self.open, false);
++    }
++
++    /// Whether `pid` may sudo without a password.
++    pub fn sudo_ok(&self, pid: i32) -> bool {
++        if self.unlocked {
++            return true;
++        }
++        let mut at = pid;
++        // A loop in a racing process table can't spin us.
++        for _ in 0..64 {
++            let Some((p, parent)) = self.sys.proc(at) else {
++                return false;
++            };
++            if self.grant.contains(&p) {
++                return true;
++            }
++            if parent <= 1 {
++                return false;
++            }
++            at = parent;
++        }
++        false
++    }
++
++    fn keys(&self, passphrase: &[u8]) -> Result<Keys, Why> {
++        let file = self.sys.read(File::Master).ok_or(Why::NotSetUp)?;
++        seal::open(&file, passphrase).map_err(|e| match e {
++            Error::Wrong => Why::WrongPassphrase,
++            Error::Corrupt => Why::Io("master file damaged".into()),
++        })
++    }
++
++    /// First run: the master file for `passphrase`, the fs key in.
++    pub fn init(&mut self, passphrase: &[u8]) -> Result<(), Why> {
++        if self.sys.read(File::Master).is_some() {
++            return Err(Why::AlreadySetUp);
++        }
++        if !seal::passphrase_ok(passphrase) {
++            return Err(Why::BadPassphrase);
++        }
++        let (file, keys) =
++            seal::create(passphrase, self.cost).map_err(|_| Why::Io("argon2".into()))?;
++        self.sys
++            .write(File::Master, &file)
++            .map_err(|e| Why::Io(e.to_string()))?;
++        self.open_with(&keys).map_err(Why::Io)
++    }
++
++    pub fn set_pin(&mut self, passphrase: &[u8], pin: &[u8]) -> Result<(), Why> {
++        if !seal::pin_ok(pin) {
++            return Err(Why::BadPin);
++        }
++        let keys = self.keys(passphrase)?;
++        let p = Pin::new(pin, self.pin_cost).map_err(|_| Why::Io("argon2".into()))?;
++        let sealed = p.seal(&keys.seal).map_err(|_| Why::Io("seal".into()))?;
++        self.sys
++            .write(File::Pin, &sealed)
++            .map_err(|e| Why::Io(e.to_string()))?;
++        self.pin = Some(p);
++        self.pin_fails = 0;
++        Ok(())
++    }
++
++    pub fn clear_pin(&mut self, passphrase: &[u8]) -> Result<(), Why> {
++        self.keys(passphrase)?;
++        match self.sys.remove(File::Pin) {
++            Ok(()) => {}
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
++            Err(e) => return Err(Why::Io(e.to_string())),
++        }
++        self.pin = None;
++        Ok(())
++    }
++
++    pub fn change_passphrase(&mut self, current: &[u8], new: &[u8]) -> Result<(), Why> {
++        if !seal::passphrase_ok(new) {
++            return Err(Why::BadPassphrase);
++        }
++        let file = self.sys.read(File::Master).ok_or(Why::NotSetUp)?;
++        let new_file = Zeroizing::new(seal::rewrap(&file, current, new, self.cost).map_err(
++            |e| match e {
++                Error::Wrong => Why::WrongPassphrase,
++                Error::Corrupt => Why::Io("master file damaged".into()),
++            },
++        )?);
++        self.sys
++            .write(File::Master, &new_file)
++            .map_err(|e| Why::Io(e.to_string()))
++    }
++}
++
++#[cfg(test)]
++pub mod tests {
++    use super::*;
++    use std::collections::HashMap;
++
++    #[derive(Default)]
++    pub struct Fake {
++        pub files: HashMap<&'static str, Vec<u8>>,
++        pub fs_keys: Vec<Vec<u8>>,
++        pub apps: Vec<Proc>,
++        /// pid -> (start, parent)
++        pub procs: HashMap<i32, (u64, i32)>,
++        pub now: u64,
++        pub marks: (bool, bool),
++    }
++
++    fn name(f: File) -> &'static str {
++        match f {
++            File::Master => "master",
++            File::Pin => "pin",
++        }
++    }
++
++    impl Sys for Fake {
++        fn read(&self, f: File) -> Option<Vec<u8>> {
++            self.files.get(name(f)).cloned()
++        }
++        fn write(&mut self, f: File, data: &[u8]) -> std::io::Result<()> {
++            self.files.insert(name(f), data.to_vec());
++            Ok(())
++        }
++        fn remove(&mut self, f: File) -> std::io::Result<()> {
++            self.files
++                .remove(name(f))
++                .map(|_| ())
++                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
++        }
++        fn add_fs_key(&mut self, key: &[u8]) -> Result<(), String> {
++            self.fs_keys.push(key.to_vec());
++            Ok(())
++        }
++        fn app_procs(&self) -> Vec<Proc> {
++            self.apps.clone()
++        }
++        fn proc(&self, pid: i32) -> Option<(Proc, i32)> {
++            self.procs
++                .get(&pid)
++                .map(|&(start, parent)| (Proc { pid, start }, parent))
++        }
++        fn now(&self) -> u64 {
++            self.now
++        }
++        fn mark(&mut self, open: bool, unlocked: bool) {
++            self.marks = (open, unlocked);
++        }
++    }
++
++    const PASS: &[u8] = b"tide lamp orbit velvet";
++
++    fn set_up() -> Lock<Fake> {
++        let mut l = Lock::new(Fake::default(), Cost::TEST, Cost::TEST);
++        l.init(PASS).unwrap();
++        l.set_pin(PASS, b"4821").unwrap();
++        // As after a reboot: a new daemon, nothing open.
++        let sys = std::mem::take(&mut l.sys);
++        let fs = sys.fs_keys.clone();
++        let mut l = Lock::new(sys, Cost::TEST, Cost::TEST);
++        l.sys.fs_keys.clear();
++        assert_eq!(fs.len(), 1);
++        l
++    }
++
++    #[test]
++    fn after_a_restart_only_the_passphrase_opens_it() {
++        let mut l = set_up();
++        assert_eq!(l.status().secret(), "passphrase");
++        assert_eq!(l.unlock(b"4821"), Answer::Wrong, "no PIN before the passphrase");
++        assert!(!l.status().unlocked);
++        assert_eq!(l.unlock(PASS), Answer::Right);
++        assert_eq!(l.sys.fs_keys.len(), 1, "the folders open");
++        assert_eq!(l.sys.marks, (true, true));
++        assert_eq!(l.status().secret(), "pin");
++    }
++
++    #[test]
++    fn then_the_pin_unlocks_and_the_key_goes_in_once() {
++        let mut l = set_up();
++        l.unlock(PASS);
++        l.lock();
++        assert!(!l.status().unlocked);
++        assert_eq!(l.unlock(b"4821"), Answer::RightPin);
++        assert!(l.status().unlocked);
++        l.lock();
++        assert_eq!(l.unlock(PASS), Answer::Right, "the passphrase still works");
++        assert_eq!(l.sys.fs_keys.len(), 1);
++    }
++
++    #[test]
++    fn five_wrong_pins_forget_it_until_the_passphrase() {
++        let mut l = set_up();
++        l.unlock(PASS);
++        l.lock();
++        for _ in 0..4 {
++            assert_eq!(l.unlock(b"0000"), Answer::Wrong);
++        }
++        assert_eq!(l.unlock(b"0000"), Answer::PinOff);
++        assert_eq!(l.status().secret(), "passphrase");
++        assert!(l.status().pin_off);
++        assert_eq!(l.unlock(b"4821"), Answer::Wrong, "the right PIN is too late");
++        assert_eq!(l.unlock(PASS), Answer::Right);
++        l.lock();
++        assert_eq!(l.unlock(b"4821"), Answer::RightPin, "back after the passphrase");
++    }
++
++    #[test]
++    fn wrong_passphrases_wait() {
++        let mut l = set_up();
++        for _ in 0..3 {
++            assert_eq!(l.unlock(b"not the passphrase"), Answer::Wrong);
++        }
++        assert_eq!(l.unlock(PASS), Answer::Wait(5), "three free, then waits");
++        l.sys.now += 300;
++        assert_eq!(l.unlock(PASS), Answer::Right);
++    }
++
++    #[test]
++    fn sudo_is_free_unlocked_and_for_what_ran_at_the_lock() {
++        let mut l = set_up();
++        // 100 wardrive (an app), 200 its later child, 300 an ssh shell,
++        // 400 sudo from the child, 500 sudo from ssh.
++        let app = Proc { pid: 100, start: 7 };
++        l.sys.apps = vec![app];
++        l.sys.procs.insert(100, (7, 50));
++        l.sys.procs.insert(50, (1, 1));
++        l.sys.procs.insert(300, (9, 1));
++        l.unlock(PASS);
++        assert!(l.sudo_ok(500), "unlocked: anything");
++        l.lock();
++        l.sys.procs.insert(200, (20, 100));
++        l.sys.procs.insert(400, (21, 200));
++        l.sys.procs.insert(500, (22, 300));
++        assert!(l.sudo_ok(400), "the capture keeps going");
++        assert!(!l.sudo_ok(500), "SSH needs the PIN while locked");
++        // The app quit and its pid came back as something else.
++        l.sys.procs.insert(100, (99, 300));
++        assert!(!l.sudo_ok(400));
++    }
++
++    #[test]
++    fn a_second_lock_adds_nothing() {
++        let mut l = set_up();
++        l.unlock(PASS);
++        l.lock();
++        l.sys.apps = vec![Proc { pid: 9, start: 1 }];
++        l.lock();
++        l.sys.procs.insert(9, (1, 1));
++        assert!(!l.sudo_ok(9), "started while locked");
++    }
++
++    #[test]
++    fn verify_allows_one_command_without_unlocking() {
++        let mut l = set_up();
++        assert_eq!(l.verify(PASS), Answer::Right, "a remote first unlock");
++        assert_eq!(l.sys.fs_keys.len(), 1);
++        assert!(!l.status().unlocked);
++        assert_eq!(l.verify(b"4821"), Answer::RightPin);
++        assert!(!l.status().unlocked);
++    }
++
++    #[test]
++    fn pin_and_passphrase_changes_need_the_passphrase() {
++        let mut l = set_up();
++        l.unlock(PASS);
++        assert_eq!(l.set_pin(b"wrong passphrase", b"1111"), Err(Why::WrongPassphrase));
++        assert_eq!(l.set_pin(PASS, b"12"), Err(Why::BadPin));
++        l.set_pin(PASS, b"777777").unwrap();
++        l.lock();
++        assert_eq!(l.unlock(b"777777"), Answer::RightPin);
++        let new = b"a brand new long passphrase";
++        assert_eq!(l.change_passphrase(PASS, b"short"), Err(Why::BadPassphrase));
++        l.change_passphrase(PASS, new).unwrap();
++        l.lock();
++        assert_eq!(l.unlock(PASS), Answer::Wrong);
++        l.sys.now += 10;
++        assert_eq!(l.unlock(new), Answer::Right);
++        l.lock();
++        assert_eq!(l.unlock(b"777777"), Answer::RightPin, "the PIN survives it");
++        l.clear_pin(new).unwrap();
++        assert_eq!(l.status().secret(), "passphrase");
++    }
++
++    #[test]
++    fn init_happens_once() {
++        let mut l = set_up();
++        assert_eq!(l.init(b"another passphrase"), Err(Why::AlreadySetUp));
++        let mut fresh = Lock::new(Fake::default(), Cost::TEST, Cost::TEST);
++        assert_eq!(fresh.status().secret(), "password");
++        assert_eq!(fresh.init(b"short"), Err(Why::BadPassphrase));
++        assert!(matches!(fresh.unlock(b"anything at all"), Answer::Broken(_)));
++    }
++}
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index a97290f..de81e8d 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -262,7 +262,11 @@ fn nested(t: &Theme, open: &[&str]) -> Canvas {
+     let mut h = Home::new(all, &pins, Layout::Text, t);
+     h.set_sort(home::Sort::Name);
+     for name in open {
+-        let pos = h.level_keys().iter().position(|k| k.ends_with(name)).unwrap();
++        let pos = h
++            .level_keys()
++            .iter()
++            .position(|k| k.ends_with(name))
++            .unwrap();
+         h.select(pos);
+         h.enter_folder(0);
+         h.settle(1000);
+@@ -400,11 +404,23 @@ fn terminal(t: &Theme) -> Canvas {
+ 
+ /// The lock screen: the field with that many dots, or None at rest.
+ fn lock(t: &Theme, field: Option<usize>, ready: bool, note: Option<(Tone, &str)>) -> Canvas {
++    lock_as(t, "password", field, ready, note)
++}
++
++/// The lock asking for `label`: doodad's passphrase or PIN.
++fn lock_as(
++    t: &Theme,
++    label: &str,
++    field: Option<usize>,
++    ready: bool,
++    note: Option<(Tone, &str)>,
++) -> Canvas {
+     let mut s = status(&[], None, "");
+     s.clock = "";
+     let l = widgets::Lock {
+         clock: "14:32",
+         date: "Sunday 22 November",
++        label,
+         field,
+         ready,
+         note,
+@@ -433,6 +449,7 @@ fn lock_playing(t: &Theme, on: bool, title: &str, artist: &str, waiting: usize)
+     let l = widgets::Lock {
+         clock: "14:32",
+         date: "Sunday 22 November",
++        label: "password",
+         field: None,
+         ready: true,
+         note: (waiting > 0).then_some((Tone::Info, count.as_str())),
+@@ -781,6 +798,47 @@ fn scenes(palette: theme::Palette, stock: Option<&Path>, all: bool) -> Vec<(&'st
+                     lock(&t, None, true, Some((Tone::Info, "No password set"))),
+                 ),
+                 ("lock-field", lock(&t, Some(0), true, None)),
++                (
++                    "lock-passphrase",
++                    lock_as(
++                        &t,
++                        "passphrase",
++                        Some(23),
++                        true,
++                        Some((Tone::Info, gh0st_shell::lock::RESTART_NOTE)),
++                    ),
++                ),
++                (
++                    "lock-passphrase-wrong",
++                    lock_as(
++                        &t,
++                        "passphrase",
++                        Some(0),
++                        true,
++                        Some((Tone::Critical, "Wrong passphrase")),
++                    ),
++                ),
++                ("lock-pin", lock_as(&t, "pin", Some(4), true, None)),
++                (
++                    "lock-pin-wrong",
++                    lock_as(
++                        &t,
++                        "pin",
++                        Some(0),
++                        true,
++                        Some((Tone::Critical, "Wrong PIN")),
++                    ),
++                ),
++                (
++                    "lock-pin-off",
++                    lock_as(
++                        &t,
++                        "passphrase",
++                        Some(0),
++                        true,
++                        Some((Tone::Warning, gh0st_shell::lock::PIN_OFF_NOTE)),
++                    ),
++                ),
+                 (
+                     "lock-notices",
+                     lock(&t, None, true, Some((Tone::Info, "2 notifications"))),
+diff --git a/crates/gh0st-shell/src/lock.rs b/crates/gh0st-shell/src/lock.rs
+index c703b8f..bd259be 100644
+--- a/crates/gh0st-shell/src/lock.rs
++++ b/crates/gh0st-shell/src/lock.rs
+@@ -28,6 +28,41 @@ pub enum Action {
+     Check(Vec<u8>),
+ }
+ 
++/// What the field asks for. doodad: the passphrase at the first unlock
++/// after a restart (it opens the encrypted folders), the PIN after that.
++/// Without `doodad-lock` it is the account password, as before.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Secret {
++    #[default]
++    Password,
++    Passphrase,
++    Pin,
++}
++
++impl Secret {
++    pub fn label(self) -> &'static str {
++        match self {
++            Secret::Password => "password",
++            Secret::Passphrase => "passphrase",
++            Secret::Pin => "pin",
++        }
++    }
++
++    pub fn wrong(self) -> &'static str {
++        match self {
++            Secret::Password => "Wrong password",
++            Secret::Passphrase => "Wrong passphrase",
++            Secret::Pin => "Wrong PIN",
++        }
++    }
++}
++
++/// Under an open passphrase field when nothing else is said: why the long
++/// one, not the PIN.
++pub const RESTART_NOTE: &str = "first unlock since restart";
++/// The PIN ran out of tries: the passphrase until it is typed.
++pub const PIN_OFF_NOTE: &str = "too many pin tries";
++
+ #[derive(Default)]
+ pub struct Lock {
+     /// The password field is open.
+@@ -230,7 +265,7 @@ pub fn draw(c: &mut Canvas, t: &Theme, s: &Status, l: &widgets::Lock) {
+         Some(n) => {
+             y += FIELD_GAP;
+             let wrong = l.note.is_some_and(|(k, _)| k == Tone::Critical);
+-            field(c, t, y, n, l.ready, wrong);
++            field(c, t, y, l.label, n, l.ready, wrong);
+             y += LINE + NOTE_GAP;
+             if let Some((tone, text)) = l.note {
+                 note(c, t, y, tone, text);
+@@ -310,12 +345,11 @@ fn playing(c: &mut Canvas, t: &Theme, y: i32, on: bool, text: &str) {
+     );
+ }
+ 
+-/// The bare password line: a dim label, a square dot a character, a thin
++/// The bare password line: a dim label (`password`, `passphrase`, `pin`), a square dot a character, a thin
+ /// caret while it takes keys, and a rule under it all.
+-fn field(c: &mut Canvas, t: &Theme, y: i32, typed: usize, ready: bool, wrong: bool) {
++fn field(c: &mut Canvas, t: &Theme, y: i32, label: &str, typed: usize, ready: bool, wrong: bool) {
+     let f = t.f.mono;
+     let x0 = (t.m.width - FIELD_W) / 2;
+-    let label = "password";
+     let h = f.cap() + 6;
+     let lw = f.measure(label);
+     widgets::text_in(c, f, Rect::new(x0, y - 3, lw, h), label, t.c.muted);
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index a4e23d0..3e8505f 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -550,6 +550,11 @@ struct Shell {
+     prompts: Prompts,
+     /// The keyring said its vault is open.
+     keyring_open: bool,
++    /// What the lock field asks for: `doodad-lock`'s answer, or the
++    /// account password without it.
++    secret: lock::Secret,
++    /// Too many wrong PINs: the passphrase until it is typed.
++    pin_off: bool,
+     /// This unlock sent the keyring a password.
+     unlock_sent: bool,
+     /// Asked to open the keyring this boot already.
+@@ -836,6 +841,8 @@ impl Shell {
+             }),
+             chime_at_wake: false,
+             keyring_open: false,
++            secret: lock::Secret::default(),
++            pin_off: false,
+             unlock_sent: false,
+             open_asked: false,
+             prompt_from: Screen::Home,
+@@ -4280,13 +4287,18 @@ impl Shell {
+         } else if wait > 0 {
+             Some((Tone::Warning, wait_note.as_str()))
+         } else if self.lock.wrong {
+-            Some((Tone::Critical, "Wrong password"))
++            Some((Tone::Critical, self.secret.wrong()))
++        } else if self.pin_off {
++            Some((Tone::Warning, lock::PIN_OFF_NOTE))
++        } else if self.secret == lock::Secret::Passphrase {
++            Some((Tone::Info, lock::RESTART_NOTE))
+         } else {
+             None
+         };
+         let l = widgets::Lock {
+             clock,
+             date: &date,
++            label: self.secret.label(),
+             field: self.lock.field_open().then(|| self.lock.typed()),
+             ready: !self.lock.checking && wait == 0,
+             note,
+diff --git a/crates/gh0st-ui/examples/updates.rs b/crates/gh0st-ui/examples/updates.rs
+index 11c0c15..578d3d3 100644
+--- a/crates/gh0st-ui/examples/updates.rs
++++ b/crates/gh0st-ui/examples/updates.rs
+@@ -1043,6 +1043,7 @@ fn n_lock(t: &Theme) -> Canvas {
+     let l = widgets::Lock {
+         clock: "14:32",
+         date: "Sunday 22 November",
++        label: "password",
+         field: None,
+         ready: false,
+         note: Some((Tone::Info, "2 notifications")),
+diff --git a/crates/gh0st-ui/src/widgets.rs b/crates/gh0st-ui/src/widgets.rs
+index ebc0145..de49d22 100644
+--- a/crates/gh0st-ui/src/widgets.rs
++++ b/crates/gh0st-ui/src/widgets.rs
+@@ -2677,6 +2677,8 @@ pub struct Lock<'a> {
+     /// typed. `None` is the resting screen, where no key types, so keys
+     /// pressed in a pocket go nowhere.
+     pub field: Option<usize>,
++    /// What the field asks for, lowercase: `password`, `passphrase`, `pin`.
++    pub label: &'a str,
+     /// The field takes keys: not while the check runs or a wait counts down.
+     pub ready: bool,
+     /// One line under the field: "Wrong password", "Try again in 5 s".
+@@ -2721,7 +2723,7 @@ pub fn lock_screen(c: &mut Canvas, t: &Theme, s: &Status, l: &Lock) {
+                 &dots,
+                 true,
+                 l.ready.then_some(dots.len()),
+-                if l.ready { "Password" } else { "" },
++                if l.ready { l.label } else { "" },
+             );
+             if matches!(l.note, Some((Tone::Critical, _))) {
+                 c.stroke_round_rect(field, t.m.radius, t.c.critical);
+-- 
+2.56.1
+

@@ -1,0 +1,581 @@
+#!/usr/bin/env python3
+"""cp0-look: keep the home screen and the look through updates.
+
+  cp0-look save [note]     snapshot now; it becomes `latest`, the known good look
+  cp0-look check [snap]    live vs latest, and that our gh0st build is in place
+  cp0-look restore [snap]  put latest (or snap) back. Merges only look keys
+  cp0-look list            the snapshots, newest last
+  cp0-look hook pre|post   what the dpkg hook runs (cp0-look.dpkg.cfg)
+
+What a snapshot holds: config.json's look keys (gh0st.home_*, palette,
+wallpaper, clock, animations, gh0st.app.<id>.folder/.name, app_desktop_*
+hide keys), settings.json, the pins, the palettes, /etc/gh0st/unsandboxed
+and nettools, and which apps are installed. Snapshots live in
+~/.local/share/cp0-look/<time>[-auto]/; `latest` points at the last good one.
+
+No shell restart: gh0st re-reads config.json and the pins after any app
+closes. Open and close an app to see a restore.
+"""
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+CFG = HOME + "/.config/cardputerzero/config.json"
+SETTINGS = HOME + "/.config/gh0st/settings.json"
+PINS = HOME + "/.local/state/gh0st/pinned"
+PALETTES = HOME + "/.config/cardputerzero/palettes"
+STORE = os.environ.get("CP0_LOOK_DIR", HOME + "/.local/share/cp0-look")
+LATEST = STORE + "/latest"
+DRIFT = STORE + "/DRIFT"
+NOTIFY = HOME + "/.local/state/gh0st/notify"
+NOTICE = "cp0-look.home"
+ETC = ["/etc/gh0st/unsandboxed", "/etc/gh0st/nettools"]
+APP_DIRS = ["/usr/share/gh0st/applications", "/usr/share/APPLaunch/applications"]
+PIN_FILE = "/etc/apt/preferences.d/cp0-gh0st-fork.pref"
+HELD = ["gh0st", "gh0st-term", "gh0st-media"]
+KEEP_AUTO = 40
+
+LOOK_KEYS = {
+    "gh0st.palette", "gh0st.wallpaper", "gh0st.home_layout", "gh0st.home_sort",
+    "gh0st.clock", "gh0st.animations", "gh0st.tour_done",
+}
+APP_LEAF = re.compile(r"gh0st\.app\.[^.]+\.(folder|name)")
+
+
+def is_look(k):
+    return k in LOOK_KEYS or k.startswith("app_desktop_") or APP_LEAF.fullmatch(k) is not None
+
+
+# ---- files -----------------------------------------------------------------
+
+def read(path, mode="r"):
+    try:
+        with open(path, mode) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def load_json(path):
+    """The parsed object, {} when missing, None when it won't parse.
+    A stock app may be rewriting it in place: read again a few times."""
+    for _ in range(5):
+        text = read(path, "rb")
+        if text is None:
+            return {}
+        try:
+            v = json.loads(text.decode("utf-8-sig"))
+            return v if isinstance(v, dict) else None
+        except ValueError:
+            time.sleep(0.05)
+    return None
+
+
+def write_atomic(path, data, mode=None):
+    if isinstance(data, str):
+        data = data.encode()
+    if mode is None:
+        try:
+            mode = os.stat(path).st_mode & 0o755
+        except OSError:
+            mode = 0o644
+    d = os.path.dirname(path)
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, ".%s.cp0-look.%d.tmp" % (os.path.basename(path), os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.fchmod(fd, mode)
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+class ConfigLock:
+    """gh0st's own lock beside config.json (config.rs Lock): flock plus our
+    pid, so gh0st and we never interleave a read-modify-write."""
+
+    def __enter__(self):
+        self.f = None
+        try:
+            fd = os.open(CFG + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return self
+        end = time.time() + 5
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.pwrite(fd, ("%-10d" % os.getpid()).encode(), 0)
+                self.f = fd
+                return self
+            except OSError:
+                if time.time() > end:
+                    os.close(fd)
+                    return self
+                time.sleep(0.01)
+
+    def __exit__(self, *a):
+        if self.f is not None:
+            os.close(self.f)
+
+
+def flatten(obj, prefix="", out=None):
+    """Nested objects as dotted keys, as gh0st reads them (config.rs parse)."""
+    out = {} if out is None else out
+    for k, v in obj.items():
+        full = prefix + "." + k if prefix else k
+        if isinstance(v, dict) and v:
+            flatten(v, full, out)
+        else:
+            out[full] = v
+    return out
+
+
+def set_nested(obj, key, v):
+    parts = key.split(".")
+    for p in parts[:-1]:
+        if not isinstance(obj.get(p), dict):
+            obj[p] = {}
+        obj = obj[p]
+    obj[parts[-1]] = v
+
+
+def dumps(obj):
+    return json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+
+
+def stock_key(f):
+    """app_desktop_<file _-ized>_<fnv1a32 of file>: the hide key gh0st reads."""
+    h = 0x811C9DC5
+    for b in f.encode():
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return "app_desktop_%s_%08x" % ("".join(c if c.isalnum() else "_" for c in f), h)
+
+
+def installed_apps():
+    out = set()
+    for d in APP_DIRS:
+        out |= {os.path.basename(p) for p in glob.glob(d + "/*.desktop")}
+    return sorted(out)
+
+
+def sh(*argv):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# ---- state -----------------------------------------------------------------
+
+def live_state():
+    """Everything a snapshot keeps, as text, keyed by its name in the snapshot."""
+    cfg = load_json(CFG)
+    st = {
+        "look.json": dumps({k: v for k, v in sorted(flatten(cfg or {}).items()) if is_look(k)}),
+        "settings.flat.json": dumps(dict(sorted(flatten(load_json(SETTINGS) or {}).items()))),
+        "pinned": read(PINS) or "",
+        "apps.txt": "".join(a + "\n" for a in installed_apps()),
+    }
+    for p in sorted(glob.glob(PALETTES + "/*.palette")):
+        st["palettes/" + os.path.basename(p)] = read(p) or ""
+    for p in ETC:
+        t = read(p)
+        if t is not None:
+            st["etc/" + os.path.basename(p)] = t
+    return st, cfg
+
+
+def fingerprint(st):
+    h = hashlib.sha256()
+    for k in sorted(st):
+        h.update(k.encode() + b"\0" + st[k].encode() + b"\0")
+    return h.hexdigest()[:16]
+
+
+def snap_state(d):
+    st = {}
+    for name in ("look.json", "settings.flat.json", "pinned", "apps.txt"):
+        st[name] = read(os.path.join(d, name)) or ""
+    for sub in ("palettes", "etc"):
+        for p in sorted(glob.glob(os.path.join(d, sub, "*"))):
+            st[sub + "/" + os.path.basename(p)] = read(p) or ""
+    return st
+
+
+def meta(d):
+    m = {}
+    for line in (read(os.path.join(d, "meta")) or "").splitlines():
+        k, _, v = line.partition("=")
+        m[k] = v
+    return m
+
+
+def snapshots():
+    if not os.path.isdir(STORE):
+        return []
+    return sorted(e for e in os.listdir(STORE)
+                  if re.match(r"\d{8}-\d{6}", e) and os.path.isdir(os.path.join(STORE, e)))
+
+
+def resolve(name):
+    if not name or name == "latest":
+        if not os.path.exists(LATEST):
+            return None
+        return os.path.realpath(LATEST)
+    d = name if os.path.isdir(name) else os.path.join(STORE, name)
+    if not os.path.isdir(d):
+        sys.exit("cp0-look: no snapshot %s (cp0-look list)" % name)
+    return os.path.realpath(d)
+
+
+def set_latest(name):
+    tmp = LATEST + ".tmp"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    os.symlink(name, tmp)
+    os.replace(tmp, LATEST)
+
+
+# ---- guard: is our gh0st the one installed, and kept? ------------------------
+
+def guard(fast=False):
+    """[(ok, text)]. fast skips apt (the dpkg hook runs under apt's lock)."""
+    out = []
+    q = sh("dpkg-query", "-W", "-f", "${Package}\t${Version}\t${Status}\n", *HELD)
+    pk = {}
+    for line in q.splitlines():
+        p = line.split("\t")
+        if len(p) == 3:
+            pk[p[0]] = (p[1], p[2])
+    ver = pk.get("gh0st", ("", ""))[0]
+    ours = "+doodad" in ver
+    out.append((ours,
+                "gh0st %s%s" % (ver or "not installed",
+                                "" if ours else ": NOT our build, the text home is gone")))
+    bad = [l for l in sh("dpkg", "--verify", "gh0st").splitlines() if l.strip()]
+    out.append((not bad, "gh0st files match the package" if not bad else
+                "gh0st files changed outside dpkg: " + "; ".join(l.split()[-1] for l in bad[:3])))
+    unheld = [n for n in HELD if n in pk and not pk[n][1].startswith("hold")]
+    out.append((not unheld, "held: " + ", ".join(HELD) if not unheld else
+                "not held: %s (sudo apt-mark hold %s)" % (", ".join(unheld), " ".join(unheld))))
+    has_pin = os.path.exists(PIN_FILE)
+    if not has_pin:
+        out.append((False, "no apt pin %s (install.sh look)" % PIN_FILE))
+    elif not fast:
+        # The update engine passes -o Dir::Etc::Preferences; preferences.d still counts.
+        pol = sh("apt-cache", "-o", "Dir::Etc::Preferences=/nonexistent", "policy", "gh0st")
+        cand = re.search(r"Candidate:\s*(\S+)", pol)
+        cand = cand.group(1) if cand else ""
+        out.append((cand == ver, "apt keeps our gh0st (candidate %s)" % cand if cand == ver else
+                    "apt would replace gh0st with %s" % cand))
+    else:
+        out.append((True, "apt pin in place"))
+    return out
+
+
+# ---- diff --------------------------------------------------------------------
+
+def show(v):
+    return json.dumps(v, ensure_ascii=False)
+
+
+def diff(old, new):
+    """(drift lines, info lines) from snapshot state `old` to live `new`."""
+    drift, info = [], []
+    a = json.loads(old.get("look.json") or "{}")
+    b = json.loads(new.get("look.json") or "{}")
+    for k in sorted(set(a) | set(b)):
+        if k not in b:
+            drift.append("gone     %s (was %s)" % (k, show(a[k])))
+        elif k not in a:
+            info.append("new      %s = %s" % (k, show(b[k])))
+        elif a[k] != b[k]:
+            drift.append("changed  %s: %s -> %s" % (k, show(a[k]), show(b[k])))
+    a = json.loads(old.get("settings.flat.json") or "{}")
+    b = json.loads(new.get("settings.flat.json") or "{}")
+    for k in sorted(set(a) | set(b)):
+        if a.get(k) != b.get(k):
+            (drift if k in a else info).append(
+                "settings %s: %s -> %s" % (k, show(a.get(k)), show(b.get(k))))
+    if old.get("pinned", "") != new.get("pinned", ""):
+        drift.append("pinned   %s -> %s" % (" ".join(old.get("pinned", "").split()) or "(none)",
+                                             " ".join(new.get("pinned", "").split()) or "(none)"))
+    for k in sorted(set(old) | set(new)):
+        if k.startswith(("palettes/", "etc/")) and old.get(k) != new.get(k):
+            if k in old:
+                drift.append("%-8s %s" % ("file", k + (" gone" if k not in new else " changed")))
+            else:
+                info.append("file     %s new" % k)
+    a = set(old.get("apps.txt", "").split())
+    b = set(new.get("apps.txt", "").split())
+    if a - b:
+        drift.append("apps     gone: " + " ".join(sorted(a - b)))
+    if b - a:
+        info.append("apps     new: " + " ".join(sorted(b - a)))
+    return drift, info
+
+
+def legacy_hides(cfg):
+    """Unhashed app_desktop_<x>=0 keys gh0st ignores, for apps still installed."""
+    out = []
+    for f in installed_apps():
+        k = stock_key(f)
+        legacy = k[:-9]
+        if cfg.get(legacy) == 0 and k not in cfg:
+            out.append(f)
+    return out
+
+
+# ---- notices -----------------------------------------------------------------
+
+def notify(title, body):
+    os.makedirs(NOTIFY, exist_ok=True)
+    text = "title=%s\nbody=%s\ntone=warning\ntime=%d\n" % (title[:60], body[:120], time.time())
+    tmp = os.path.join(NOTIFY, "." + NOTICE + ".tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, os.path.join(NOTIFY, NOTICE))
+
+
+def clear_notice():
+    for p in (os.path.join(NOTIFY, NOTICE), DRIFT):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+# ---- commands ----------------------------------------------------------------
+
+def save(note="", auto=False, quiet=False, move_latest=True):
+    st, cfg = live_state()
+    if cfg is None:
+        if not quiet:
+            print("cp0-look: config.json won't parse; not saving it as good")
+        return None
+    fp = fingerprint(st)
+    snaps = snapshots()
+    latest = resolve("latest")
+    if auto and snaps and meta(os.path.join(STORE, snaps[-1])).get("fp") == fp:
+        return snaps[-1]
+    if not auto and latest and meta(latest).get("fp") == fp:
+        clear_notice()
+        if not quiet:
+            print("cp0-look: unchanged since %s (latest)" % os.path.basename(latest))
+        return os.path.basename(latest)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    name, n = stamp + ("-auto" if auto else ""), 1
+    while os.path.exists(os.path.join(STORE, name)):
+        n += 1
+        name = "%s.%d%s" % (stamp, n, "-auto" if auto else "")
+    d = os.path.join(STORE, name)
+    os.makedirs(d, mode=0o700)
+    os.chmod(STORE, 0o700)
+    for k, text in st.items():
+        p = os.path.join(d, k)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        write_atomic(p, text, 0o600)
+    for src, dst in ((CFG, "config.json"), (SETTINGS, "settings.json")):
+        t = read(src, "rb")
+        if t is not None:
+            write_atomic(os.path.join(d, dst), t, 0o600)
+    g = guard(fast=auto)
+    q = sh("dpkg-query", "-W", "-f", "${Package}=${Version} ", *HELD).strip()
+    m = ["time=%s" % time.strftime("%Y-%m-%d %H:%M:%S %z"), "kind=%s" % ("auto" if auto else "manual"),
+         "note=%s" % note.replace("\n", " "), "fp=%s" % fp, "packages=%s" % q,
+         "guard=%s" % ("ok" if all(ok for ok, _ in g) else "fail")]
+    write_atomic(os.path.join(d, "meta"), "\n".join(m) + "\n", 0o600)
+    # An auto snapshot is good only if nothing flagged the look since the
+    # last good one, and our gh0st is the one installed.
+    good = move_latest and (not auto or (not os.path.exists(DRIFT) and all(ok for ok, _ in g)))
+    if good:
+        set_latest(name)
+    if not auto:
+        clear_notice()
+    prune()
+    if not quiet:
+        print("cp0-look: saved %s%s" % (name, " (latest)" if good else ""))
+    return name
+
+
+def prune():
+    keep = os.path.basename(os.path.realpath(LATEST)) if os.path.exists(LATEST) else ""
+    autos = [s for s in snapshots() if s.endswith("-auto") and s != keep]
+    for s in autos[:-KEEP_AUTO]:
+        shutil.rmtree(os.path.join(STORE, s), ignore_errors=True)
+
+
+def check(name=None, fast=False, quiet=False):
+    """Prints a report unless quiet. Returns (code, drift, guard failures):
+    code 0 clean, 1 look drifted, 2 guard failed, 3 both."""
+    g = guard(fast)
+    fails = [t for ok, t in g if not ok]
+    d = resolve(name)
+    st, cfg = live_state()
+    drift, info = ([], [])
+    if d:
+        drift, info = diff(snap_state(d), st)
+    if cfg is None:
+        drift.insert(0, "config.json won't parse")
+    if not quiet:
+        print("gh0st")
+        for ok, t in g:
+            print("  %s %s" % ("ok  " if ok else "FAIL", t))
+        if not d:
+            print("no snapshot yet: cp0-look save")
+        else:
+            m = meta(d)
+            print("look vs %s%s (%s)" % (os.path.basename(d), " [latest]" if not name else "",
+                                         m.get("note") or m.get("kind", "")))
+            lines = drift + info
+            for l in lines[:40]:
+                print("  " + l)
+            if len(lines) > 40:
+                print("  ... %d more" % (len(lines) - 40))
+            if not lines:
+                print("  same")
+        for f in legacy_hides(cfg or {}):
+            print("  note: %s has only the unhashed hide key; gh0st shows it" % f)
+        if drift:
+            print("%d change%s. cp0-look restore puts them back; cp0-look save keeps them."
+                  % (len(drift), "" if len(drift) == 1 else "s"))
+    return (1 if drift else 0) | (2 if fails else 0), drift, fails
+
+
+def restore(name=None):
+    d = resolve(name)
+    if not d:
+        sys.exit("cp0-look: no snapshot yet (cp0-look save)")
+    save("before restore", auto=True, quiet=True, move_latest=False)
+    did = []
+    snap = snap_state(d)
+    want = json.loads(snap["look.json"] or "{}")
+    with ConfigLock():
+        cfg = load_json(CFG)
+        if cfg is None:
+            full = read(os.path.join(d, "config.json"), "rb")
+            if full is None:
+                sys.exit("cp0-look: config.json won't parse and the snapshot has no copy")
+            shutil.copy2(CFG, CFG + ".cp0-look-broken")
+            write_atomic(CFG, full)
+            did.append("config.json: broken, put back whole (old one kept as .cp0-look-broken)")
+        else:
+            have = flatten(cfg)
+            n = 0
+            for k, v in want.items():
+                if have.get(k, object()) != v:
+                    set_nested(cfg, k, v)
+                    n += 1
+            if n:
+                write_atomic(CFG, dumps(cfg))
+                did.append("config.json: %d look key%s" % (n, "" if n == 1 else "s"))
+        sw = json.loads(snap["settings.flat.json"] or "{}")
+        if sw:
+            s = load_json(SETTINGS)
+            if s is not None:
+                have = flatten(s)
+                n = 0
+                for k, v in sw.items():
+                    if have.get(k, object()) != v:
+                        set_nested(s, k, v)
+                        n += 1
+                if n:
+                    os.makedirs(os.path.dirname(SETTINGS), mode=0o700, exist_ok=True)
+                    write_atomic(SETTINGS, dumps(s), 0o600)
+                    did.append("settings.json: %d key%s" % (n, "" if n == 1 else "s"))
+    if snap["pinned"] and read(PINS) != snap["pinned"]:
+        write_atomic(PINS, snap["pinned"])
+        did.append("pinned")
+    for k, text in snap.items():
+        if k.startswith("palettes/"):
+            p = os.path.join(PALETTES, k.split("/", 1)[1])
+            if read(p) != text:
+                write_atomic(p, text, 0o644)
+                did.append(k)
+        elif k.startswith("etc/"):
+            p = "/etc/gh0st/" + k.split("/", 1)[1]
+            if read(p) != text:
+                src = os.path.join(d, k)
+                r = subprocess.run(["sudo", "-n", "install", "-D", "-m644", src, p],
+                                   capture_output=True)
+                did.append(p if r.returncode == 0 else
+                           "%s NOT restored (run: sudo install -m644 %s %s)" % (p, src, p))
+    gone = set(snap["apps.txt"].split()) - set(installed_apps())
+    clear_notice()
+    print("cp0-look: restored %s" % os.path.basename(d))
+    for l in did or ["nothing to do: live matches"]:
+        print("  " + l)
+    if gone:
+        print("  apps no longer installed (reinstall them): " + " ".join(sorted(gone)))
+    fails = [t for ok, t in guard() if not ok]
+    for t in fails:
+        print("  gh0st: " + t)
+    if did:
+        print("open and close any app to reload home")
+
+
+def hook(phase):
+    """Run by /usr/local/sbin/cp0-look-hook as the user, around every dpkg run.
+    Never fails: dpkg would stop on an error."""
+    try:
+        if phase == "pre":
+            save("before a package change", auto=True, quiet=True)
+            return
+        code, drift, fails = check(fast=True, quiet=True)
+        if code == 0:
+            clear_notice()
+            return
+        with open(DRIFT, "w") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S\n") + "\n".join(fails + drift) + "\n")
+        if fails:
+            notify("gh0st replaced: home at risk", fails[0] + ". See cp0-look check")
+        else:
+            notify("home changed by an update",
+                   "%d change%s. cp0-look restore puts it back" % (len(drift), "" if len(drift) == 1 else "s"))
+        sys.stderr.write("cp0-look: %s. Run cp0-look check.\n" % (fails[0] if fails else
+                         "%d home change%s after this package change" % (len(drift), "" if len(drift) == 1 else "s")))
+    except Exception as e:  # noqa: BLE001 never break dpkg
+        sys.stderr.write("cp0-look hook: %s\n" % e)
+
+
+def list_snaps():
+    keep = os.path.basename(os.path.realpath(LATEST)) if os.path.exists(LATEST) else ""
+    for s in snapshots():
+        m = meta(os.path.join(STORE, s))
+        print("%s %-22s %-6s %s" % ("*" if s == keep else " ", s, m.get("guard", ""), m.get("note", "")))
+    if os.path.exists(DRIFT):
+        print("flagged since " + (read(DRIFT) or "").splitlines()[0] + ": latest won't move until save or restore")
+
+
+def main(argv):
+    cmd = argv[0] if argv else "check"
+    arg = argv[1] if len(argv) > 1 else None
+    os.makedirs(STORE, mode=0o700, exist_ok=True)
+    if cmd == "save":
+        save(" ".join(argv[1:]))
+    elif cmd == "check":
+        return check(arg)[0]
+    elif cmd == "restore":
+        restore(arg)
+    elif cmd == "list":
+        list_snaps()
+    elif cmd == "hook" and arg in ("pre", "post"):
+        hook(arg)
+    else:
+        sys.stdout.write(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,765 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 12:22:28 -0800
+Subject: [PATCH] Home: organize on device (move, rename, keys card), clear the
+ text home's bottom strip
+
+---
+ crates/gh0st-core/src/apps.rs         |  64 ++++++++
+ crates/gh0st-shell/src/folder_card.rs |  39 ++++-
+ crates/gh0st-shell/src/home.rs        |  97 ++++++++++--
+ crates/gh0st-shell/src/keys_card.rs   |  62 ++++++++
+ crates/gh0st-shell/src/lib.rs         |   1 +
+ crates/gh0st-shell/src/run.rs         | 204 +++++++++++++++++++++++++-
+ 6 files changed, 446 insertions(+), 21 deletions(-)
+ create mode 100644 crates/gh0st-shell/src/keys_card.rs
+
+diff --git a/crates/gh0st-core/src/apps.rs b/crates/gh0st-core/src/apps.rs
+index 91c7555..af78ab0 100644
+--- a/crates/gh0st-core/src/apps.rs
++++ b/crates/gh0st-core/src/apps.rs
+@@ -267,6 +267,42 @@ pub fn move_pin(pins: &[String], visible: &[String], file: &str, d: i32) -> Opti
+     Some(out)
+ }
+ 
++/// The pins after moving `key` by `d` slots in `level`, the keys one home
++/// level shows, in order. The whole level is pinned as shown, so anything
++/// can go anywhere. Pins elsewhere keep their order. None: it can't move.
++pub fn move_in_level(
++    pins: &[String],
++    level: &[String],
++    key: &str,
++    d: isize,
++) -> Option<Vec<String>> {
++    let from = level.iter().position(|k| k == key)?;
++    let to = (from as isize + d).clamp(0, level.len() as isize - 1) as usize;
++    if to == from {
++        return None;
++    }
++    let mut out = level.to_vec();
++    let item = out.remove(from);
++    out.insert(to, item);
++    out.extend(pins.iter().filter(|p| !level.contains(p)).cloned());
++    Some(out)
++}
++
++/// The pins with folder `old` renamed `new`. Into a pinned folder: one pin.
++pub fn rename_folder_pin(pins: &[String], old: &str, new: &str) -> Vec<String> {
++    let (old, new) = (format!("folder:{old}"), format!("folder:{new}"));
++    let merge = pins.contains(&new);
++    pins.iter()
++        .filter(|p| !(merge && **p == old))
++        .map(|p| if *p == old { new.clone() } else { p.clone() })
++        .collect()
++}
++
++/// An app's own name on home, set from home's menu: `gh0st.app.<file>.name`.
++pub fn name_key(file: &str) -> String {
++    app_key(file, "name")
++}
++
+ #[derive(Clone, Debug)]
+ pub struct App {
+     /// File name of the `.desktop`, unique across both folders.
+@@ -839,6 +875,34 @@ mod tests {
+         assert_eq!(move_pin(&pins, &shown, "x", 1), None, "not pinned");
+     }
+ 
++    #[test]
++    fn a_move_pins_the_level_in_its_new_order() {
++        let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
++        let pins = v("x b");
++        let level = v("b a c d");
++        assert_eq!(move_in_level(&pins, &level, "c", -2), Some(v("c b a d x")));
++        assert_eq!(
++            move_in_level(&pins, &level, "a", 3),
++            Some(v("b c d a x")),
++            "stops at the end"
++        );
++        assert_eq!(move_in_level(&pins, &level, "b", -1), None, "already first");
++        assert_eq!(move_in_level(&pins, &level, "z", 1), None, "not here");
++    }
++
++    #[test]
++    fn a_renamed_folder_keeps_its_pin_place() {
++        let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
++        let pins = v("folder:a folder:b x");
++        assert_eq!(rename_folder_pin(&pins, "a", "c"), v("folder:c folder:b x"));
++        assert_eq!(
++            rename_folder_pin(&pins, "a", "b"),
++            v("folder:b x"),
++            "merged"
++        );
++        assert_eq!(rename_folder_pin(&pins, "q", "r"), pins, "not pinned");
++    }
++
+     #[test]
+     fn settings_then_the_stock_order() {
+         let t = Tree::new("order");
+diff --git a/crates/gh0st-shell/src/folder_card.rs b/crates/gh0st-shell/src/folder_card.rs
+index 604749d..ec2924b 100644
+--- a/crates/gh0st-shell/src/folder_card.rs
++++ b/crates/gh0st-shell/src/folder_card.rs
+@@ -1,4 +1,5 @@
+-//! The card that names an app's home folder, from home's menu. The shell
++//! The card that names an app's home folder, or renames an app or a
++//! folder, from home's menu. The shell
+ //! holds the keyboard on home, so no app reads what is typed. No I/O: the
+ //! shell writes the name.
+ 
+@@ -12,9 +13,20 @@ use gh0st_ui::widgets::{self, Hint};
+ /// Longer names don't fit a tile's label anyway.
+ pub const MAX_CHARS: usize = 32;
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Kind {
++    /// The app's folder.
++    Folder,
++    /// The app's name on home.
++    RenameApp,
++    /// A folder's name. `file` is the folder's name as it was.
++    RenameFolder,
++}
++
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct FolderCard {
+-    /// The app's desktop file.
++    pub kind: Kind,
++    /// The app's desktop file, or the folder's name.
+     pub file: String,
+     /// The app's name, for the title.
+     pub app: String,
+@@ -47,6 +59,7 @@ pub enum Action {
+ impl FolderCard {
+     pub fn new(file: &str, app: &str, folder: &str) -> FolderCard {
+         FolderCard {
++            kind: Kind::Folder,
+             file: file.into(),
+             app: app.into(),
+             text: {
+@@ -58,6 +71,20 @@ impl FolderCard {
+         }
+     }
+ 
++    pub fn rename_app(file: &str, name: &str) -> FolderCard {
++        FolderCard {
++            kind: Kind::RenameApp,
++            ..FolderCard::new(file, name, name)
++        }
++    }
++
++    pub fn rename_folder(name: &str) -> FolderCard {
++        FolderCard {
++            kind: Kind::RenameFolder,
++            ..FolderCard::new(name, name, name)
++        }
++    }
++
+     pub fn text(&self) -> &str {
+         self.text.text()
+     }
+@@ -111,11 +138,15 @@ impl FolderCard {
+     pub fn draw(&self, c: &mut Canvas, t: &Theme) {
+         c.set_clip(c.bounds());
+         widgets::scrim(c, t, widgets::body(t));
+-        let title = format!("Folder for {}", self.app);
++        let (title, hint) = match self.kind {
++            Kind::Folder => (format!("Folder for {}", self.app), "Name, empty for none"),
++            Kind::RenameApp => (format!("Rename {}", self.app), "Name, empty for its own"),
++            Kind::RenameFolder => (format!("Rename {}", self.app), "Name"),
++        };
+         let body = widgets::card(c, t, Self::rect(t), &title, t.c.accent);
+         let field = Rect::new(body.x, body.y, body.w, t.m.field_h);
+         let (text, at) = (self.text.text(), Some(self.text.caret()));
+-        widgets::text_field(c, t, field, text, false, at, "Name, empty for none");
++        widgets::text_field(c, t, field, text, false, at, hint);
+         widgets::hint_bar(c, t, &HINTS, None);
+     }
+ }
+diff --git a/crates/gh0st-shell/src/home.rs b/crates/gh0st-shell/src/home.rs
+index b3f714f..09b2985 100644
+--- a/crates/gh0st-shell/src/home.rs
++++ b/crates/gh0st-shell/src/home.rs
+@@ -158,7 +158,15 @@ pub fn draw_menu(c: &mut Canvas, t: &Theme, rows: &[MenuRow], sel: usize, top: u
+ /// the middle centred, the right one right (`col` is the 0-based column). The
+ /// selected name draws in `fg` with an underline under it; the rest in `soft`.
+ /// Elides to the cell so a long name never spills.
+-fn text_tile(c: &mut Canvas, t: &Theme, r: Rect, item: &AppItem, is_folder: bool, col: usize, selected: bool) {
++fn text_tile(
++    c: &mut Canvas,
++    t: &Theme,
++    r: Rect,
++    item: &AppItem,
++    is_folder: bool,
++    col: usize,
++    selected: bool,
++) {
+     let f = t.f.body;
+     let ink = if selected { t.c.fg } else { widgets::soft(t) };
+     let mut label = item.label.to_lowercase();
+@@ -169,9 +177,9 @@ fn text_tile(c: &mut Canvas, t: &Theme, r: Rect, item: &AppItem, is_folder: bool
+     let max = r.w - 2 * inset;
+     let tw = f.measure(&label).min(max);
+     let x = match col {
+-        0 => r.x + inset,                 // left column: left aligned
+-        1 => r.x + (r.w - tw) / 2,        // middle column: centred
+-        _ => r.x + r.w - inset - tw,      // right column: right aligned
++        0 => r.x + inset,            // left column: left aligned
++        1 => r.x + (r.w - tw) / 2,   // middle column: centred
++        _ => r.x + r.w - inset - tw, // right column: right aligned
+     };
+     let y = r.y + (r.h + f.cap()) / 2;
+     f.draw_elided(c, x, y, &label, max, ink);
+@@ -403,7 +411,10 @@ impl Geo {
+ 
+     /// The text home's cell `slot` in its 3-column grid.
+     fn text_tile(&self, slot: usize) -> Rect {
+-        let (col, row) = ((slot % self.text_cols) as i32, (slot / self.text_cols) as i32);
++        let (col, row) = (
++            (slot % self.text_cols) as i32,
++            (slot / self.text_cols) as i32,
++        );
+         Rect::new(
+             self.text_grid.x + col * (self.text_tile_w + self.gap),
+             self.text_grid.y + row * (self.text_tile_h + self.gap),
+@@ -465,6 +476,8 @@ pub struct Home {
+     marquee: Marquee,
+     /// Something lies over home, such as its menu: nothing slides.
+     covered: bool,
++    /// The name of what the arrows move, while one is lifted.
++    moving: Option<String>,
+ }
+ 
+ impl Home {
+@@ -480,6 +493,7 @@ impl Home {
+             shown: Vec::new(),
+             selected: 0,
+             top: 0,
++            moving: None,
+             geo: Geo::new(t),
+             art: art_sizes(t),
+             animations: true,
+@@ -508,6 +522,45 @@ impl Home {
+         }
+     }
+ 
++    /// The pin keys of what this level shows, in order. None while searching.
++    pub fn level_keys(&self) -> Vec<String> {
++        if !self.query.is_empty() {
++            return Vec::new();
++        }
++        self.shown
++            .iter()
++            .map(|&i| pin_key(&self.entries[i]))
++            .collect()
++    }
++
++    /// Selects the item with pin key `key`, if this level shows it.
++    pub fn select_key(&mut self, key: &str) -> bool {
++        let pos = self
++            .shown
++            .iter()
++            .position(|&i| pin_key(&self.entries[i]) == key);
++        if let Some(p) = pos {
++            self.select(p);
++        }
++        pos.is_some()
++    }
++
++    /// How many slots an arrow moves a lifted item: a row's worth on the
++    /// grid's up and down.
++    pub fn move_step(&self, dx: i32, dy: i32) -> isize {
++        let cols = match self.layout {
++            Layout::Grid => self.geo.cols,
++            Layout::Text => self.geo.text_cols,
++            Layout::List | Layout::Row => 1,
++        };
++        (dx as isize) + (dy as isize) * cols as isize
++    }
++
++    /// Names the item being moved in the top bar, or stops when None.
++    pub fn set_moving(&mut self, name: Option<String>) {
++        self.moving = name;
++    }
++
+     /// The folder open, if one is.
+     pub fn open_folder(&self) -> Option<&str> {
+         self.open.as_deref()
+@@ -1062,6 +1115,15 @@ impl Home {
+             }
+             None => widgets::status_bar(c, t, status),
+         }
++        if let Some(name) = &self.moving {
++            let title = format!("Moving {name}");
++            let bar = Status {
++                icon: "arrow-left-right",
++                title: &title,
++                ..*status
++            };
++            widgets::status_bar(c, t, &bar);
++        }
+         if self.shown.is_empty() {
+             let msg = format!("No app matches \u{201c}{}\u{201d}", self.query.text());
+             widgets::text_centre(c, t.f.body, widgets::content(t), &msg, t.c.muted);
+@@ -1086,7 +1148,12 @@ impl Home {
+             Mode::Nav => {
+                 // Text home is bare: no bottom action bar (the user's "no
+                 // strip" ask). Nav keys still work; the menu opens on 8.
+-                if self.layout != Layout::Text {
++                // The strip is still cleared: the body clear above skips it,
++                // and the switcher's or power dialog's chips would stay.
++                if self.layout == Layout::Text {
++                    let h = t.m.hint_h;
++                    c.clear(Rect::new(0, t.m.height - h, t.m.width, h), t.c.bg);
++                } else {
+                     widgets::action_bar(c, t, &chips(false, self.open.is_some()));
+                 }
+                 // Which page of the grid: a scrollbar in the right margin, as
+@@ -1118,14 +1185,22 @@ impl Home {
+     }
+ 
+     /// Draws one grid page starting at `top`, shifted `dx` pixels.
+-    fn grid_page(&self, c: &mut Canvas, t: &Theme, top: usize, dx: i32, dy: i32, frame: Option<Rect>) {
++    fn grid_page(
++        &self,
++        c: &mut Canvas,
++        t: &Theme,
++        top: usize,
++        dx: i32,
++        dy: i32,
++        frame: Option<Rect>,
++    ) {
+         let frame = frame.map(|f| Rect::new(f.x + dx, f.y + dy, f.w, f.h));
+         // The text home underlines the selected name (in text_tile); every
+         // other layout boxes it with the selection frame.
+-        if let Some(f) = frame {
+-            if self.layout != Layout::Text {
+-                widgets::selection(c, t, f);
+-            }
++        if let Some(f) = frame
++            && self.layout != Layout::Text
++        {
++            widgets::selection(c, t, f);
+         }
+         let per = self.per_screen();
+         for index in top..(top + per).min(self.shown.len()) {
+diff --git a/crates/gh0st-shell/src/keys_card.rs b/crates/gh0st-shell/src/keys_card.rs
+new file mode 100644
+index 0000000..4b37e3f
+--- /dev/null
++++ b/crates/gh0st-shell/src/keys_card.rs
+@@ -0,0 +1,62 @@
++//! Home's keys, on a card over home: `?` or `h`, or the menu's Keys row.
++//! Any key puts it away.
++
++use gh0st_ui::Canvas;
++use gh0st_ui::geom::Rect;
++use gh0st_ui::theme::Theme;
++use gh0st_ui::widgets::{self, Hint};
++
++const fn h(key: &'static str, label: &'static str) -> Hint<'static> {
++    Hint { key, label }
++}
++
++/// Two columns: getting around on the left, arranging on the right.
++pub const ROWS: [[Hint<'static>; 2]; 5] = [
++    [h("Enter", "open"), h("m", "move")],
++    [h("4", "back"), h("r", "rename")],
++    [h("s", "find"), h("o", "folder")],
++    [h("l", "layout"), h("p", "pin")],
++    [h("8", "menu"), h("Esc", "hold: power")],
++];
++
++const CLOSE: [Hint<'static>; 1] = [h("Esc", "close")];
++
++pub fn rect(t: &Theme) -> Rect {
++    let body = widgets::body(t);
++    let h = widgets::card_h(t, ROWS.len() as i32 * t.m.keys_line_h);
++    let m = t.m.dialog_margin / 2;
++    Rect::new(m, body.y + (body.h - h).max(0) / 2, t.m.width - 2 * m, h)
++}
++
++pub fn draw(c: &mut Canvas, t: &Theme) {
++    c.set_clip(c.bounds());
++    widgets::scrim(c, t, widgets::body(t));
++    let body = widgets::card(c, t, rect(t), "Keys", t.c.accent);
++    let half = body.w / 2;
++    for (i, row) in ROWS.iter().enumerate() {
++        let y = body.y + i as i32 * t.m.keys_line_h;
++        widgets::key_row(c, t, body.x, y, &row[..1]);
++        widgets::key_row(c, t, body.x + half, y, &row[1..]);
++    }
++    widgets::hint_bar(c, t, &CLOSE, None);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn every_column_fits_its_half() {
++        let t = Theme::default();
++        let r = rect(&t);
++        let half = (r.w - 2 * t.m.card_inset) / 2;
++        for row in ROWS {
++            for hint in row {
++                let label = hint.label;
++                assert!(widgets::key_row_w(&t, &[hint]) < half, "{label}");
++            }
++        }
++        let body = widgets::body(&t);
++        assert!(r.bottom() <= body.bottom(), "fits above the bottom bar");
++    }
++}
+diff --git a/crates/gh0st-shell/src/lib.rs b/crates/gh0st-shell/src/lib.rs
+index 89497ba..9132ae3 100644
+--- a/crates/gh0st-shell/src/lib.rs
++++ b/crates/gh0st-shell/src/lib.rs
+@@ -8,6 +8,7 @@ pub mod folder_card;
+ pub mod gesture;
+ pub mod hold;
+ pub mod home;
++pub mod keys_card;
+ pub mod lock;
+ pub mod motion;
+ pub mod mouse;
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index 0e9b0b0..67a9911 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -472,6 +472,10 @@ struct Shell {
+     esc_armed: bool,
+     /// Home's menu, open on 8.
+     home_menu: Option<HomeMenu>,
++    /// The pin key of what the arrows move on home, while one is lifted.
++    moving: Option<String>,
++    /// Home's keys on a card, until any key.
++    keys_help: bool,
+     /// Every notice shown, newest first: posted and not dismissed.
+     notices: Vec<Notice>,
+     /// Ids and times already seen, so only a new post toasts.
+@@ -772,6 +776,8 @@ impl Shell {
+             enter_armed: false,
+             esc_armed: false,
+             home_menu: None,
++            moving: None,
++            keys_help: false,
+             notices: Vec::new(),
+             notices_known: Vec::new(),
+             dismissed: Dismissed::load(&notify::dismissed_path()),
+@@ -2115,7 +2121,12 @@ impl Shell {
+         let icon = icon_for(&a.icon, a.ours, custom, tint, |p| self.picture(p));
+         Entry {
+             id: a.file.clone(),
+-            name: a.entry.name.clone(),
++            name: self
++                .config
++                .get_str(&apps::name_key(&a.file))
++                .map(str::trim)
++                .filter(|n| !n.is_empty())
++                .map_or_else(|| a.entry.name.clone(), String::from),
+             note: a.entry.comment.clone(),
+             icon,
+             count: self.count_for(a),
+@@ -5524,6 +5535,17 @@ impl Shell {
+     }
+ 
+     fn nav_key(&mut self, k: Key) {
++        if self.keys_help {
++            if k.state == State::Press {
++                self.keys_help = false;
++                self.dirty = true;
++            }
++            return;
++        }
++        if self.moving.is_some() {
++            self.move_key(&k);
++            return;
++        }
+         // Held, Esc opens the power dialog. Esc out of search never starts
+         // it: that press was search's. In a folder it is Back, at once.
+         if k.is(code::ESC) {
+@@ -5575,6 +5597,23 @@ impl Shell {
+             }
+             Some('8') => self.open_menu(0),
+             Some('p') => self.toggle_pin(),
++            Some('?' | 'h') => {
++                self.keys_help = true;
++                self.dirty = true;
++            }
++            Some('m') => {
++                if let Some((key, name)) = self
++                    .home
++                    .selected()
++                    .map(|e| (home::pin_key(e), e.name.clone()))
++                {
++                    self.start_move(&key, &name);
++                }
++            }
++            Some('r') if self.home.selected().is_some() => {
++                self.open_menu(MenuAct::Rename.row());
++                self.open_rename_card();
++            }
+             Some('o') if self.home.selected().is_some_and(|e| !e.is_folder) => {
+                 self.open_menu(MenuAct::Folder.row());
+                 self.open_folder_card();
+@@ -5602,6 +5641,8 @@ impl Shell {
+             .map(|&act| {
+                 let (label, value, keys) = match act {
+                     MenuAct::Pin => (pin.clone(), String::new(), "p"),
++                    MenuAct::Move => ("Move".into(), String::new(), "m"),
++                    MenuAct::Rename => ("Rename".into(), String::new(), "r"),
+                     MenuAct::Folder => (
+                         "Folder".into(),
+                         match app.map(|f| apps::folder(&self.config, f)) {
+@@ -5613,6 +5654,7 @@ impl Shell {
+                     MenuAct::Layout => ("Layout".into(), self.home.layout().label().into(), "l"),
+                     MenuAct::Sort => ("Sort".into(), self.home.sort().label().into(), ""),
+                     MenuAct::Find => ("Find".into(), String::new(), "s"),
++                    MenuAct::Keys => ("Keys".into(), String::new(), "?"),
+                     MenuAct::Notices => (
+                         "Notifications".into(),
+                         match self.notices.len() {
+@@ -5625,7 +5667,7 @@ impl Shell {
+                     MenuAct::Power => ("Power".into(), String::new(), "Esc"),
+                 };
+                 let dim = match act {
+-                    MenuAct::Pin => target.is_none(),
++                    MenuAct::Pin | MenuAct::Move | MenuAct::Rename => target.is_none(),
+                     MenuAct::Folder => app.is_none(),
+                     _ => false,
+                 };
+@@ -5700,6 +5742,9 @@ impl Shell {
+             None if k.is(code::TAB) => Some(MenuAct::Lock),
+             None => match k.ch {
+                 Some('p') => Some(MenuAct::Pin),
++                Some('m') => Some(MenuAct::Move),
++                Some('r') => Some(MenuAct::Rename),
++                Some('?' | 'h') => Some(MenuAct::Keys),
+                 Some('o') => Some(MenuAct::Folder),
+                 Some('l') => Some(MenuAct::Layout),
+                 Some('s') => Some(MenuAct::Find),
+@@ -5713,7 +5758,10 @@ impl Shell {
+         // A setting changes in place, the folder's name on a card over the
+         // menu; an action closes the menu first.
+         let target = self.home_menu.as_ref().and_then(|m| m.target.clone());
+-        if act != MenuAct::Layout && act != MenuAct::Folder && act != MenuAct::Sort {
++        if !matches!(
++            act,
++            MenuAct::Layout | MenuAct::Folder | MenuAct::Sort | MenuAct::Rename
++        ) {
+             self.home_menu = None;
+         }
+         match act {
+@@ -5722,6 +5770,18 @@ impl Shell {
+                     self.toggle_pin_of(&t.pin, &t.name);
+                 }
+             }
++            MenuAct::Move => {
++                if let Some(t) = target {
++                    self.start_move(&t.pin, &t.name);
++                }
++            }
++            MenuAct::Rename => {
++                let t = self.t;
++                if let Some(m) = self.home_menu.as_mut() {
++                    m.select(MenuAct::Rename.row(), &t, n);
++                }
++                self.open_rename_card();
++            }
+             MenuAct::Folder => {
+                 let t = self.t;
+                 if let Some(m) = self.home_menu.as_mut() {
+@@ -5732,6 +5792,7 @@ impl Shell {
+             MenuAct::Layout => self.step_layout(1),
+             MenuAct::Sort => self.step_sort(1),
+             MenuAct::Find => self.home.start_search(),
++            MenuAct::Keys => self.keys_help = true,
+             MenuAct::Notices => self.open_notices(Screen::Home),
+             MenuAct::Lock => self.lock_now(rt::now_ms()),
+             MenuAct::Power => self.power = Some(Power::default()),
+@@ -5756,6 +5817,124 @@ impl Shell {
+         self.dirty = true;
+     }
+ 
++    /// The card that renames the menu's app or folder, over the menu.
++    fn open_rename_card(&mut self) {
++        let Some(t) = self.home_menu.as_ref().and_then(|m| m.target.clone()) else {
++            return;
++        };
++        let card = match &t.app {
++            Some(file) => FolderCard::rename_app(file, &t.name),
++            None => FolderCard::rename_folder(&t.name),
++        };
++        if let Some(m) = self.home_menu.as_mut() {
++            m.card = Some(card);
++        }
++        self.dirty = true;
++    }
++
++    /// Gives app `file` its own name on home. Empty: its own again.
++    fn rename_app(&mut self, file: &str, name: &str) {
++        let key = apps::name_key(file);
++        let name = name.trim();
++        self.save_config(|c| {
++            if name.is_empty() {
++                c.remove(&key);
++            } else {
++                c.set_str(&key, name);
++            }
++        });
++        self.rescan();
++        self.home.select_app(file);
++        self.toast(if name.is_empty() {
++            "Its own name again".to_string()
++        } else {
++            format!("Renamed {name}")
++        });
++        self.dirty = true;
++    }
++
++    /// Renames folder `old` for every app in it, hidden ones too, and keeps
++    /// its pin's place. Into a folder that exists: the two merge.
++    fn rename_folder(&mut self, old: &str, new: &str) {
++        let new = new.trim();
++        if new.is_empty() || new == old {
++            return;
++        }
++        let all = apps::scan_all(&self.dirs, &self.config, gh0st_core::desktop::is_executable);
++        let files: Vec<String> = all
++            .iter()
++            .filter(|a| apps::folder(&self.config, &a.file) == old)
++            .map(|a| a.file.clone())
++            .collect();
++        self.save_config(|c| {
++            for f in &files {
++                c.set_str(&apps::folder_key(f), new);
++            }
++        });
++        let pins = apps::rename_folder_pin(&self.pins, old, new);
++        match apps::save_pins(&pins) {
++            Ok(()) => self.pins = pins,
++            Err(e) => self.toast(format!("Couldn't save the pins: {e}")),
++        }
++        self.rescan();
++        self.home.select_key(&format!("folder:{new}"));
++        self.toast(format!("Renamed {new}"));
++        self.dirty = true;
++    }
++
++    /// Lifts the item with pin key `key`: the arrows move it, Enter or
++    /// Esc puts it down.
++    fn start_move(&mut self, key: &str, name: &str) {
++        if self.home.level_keys().len() < 2 {
++            self.toast("Nothing to move it past");
++            return;
++        }
++        self.moving = Some(key.to_string());
++        self.home.set_moving(Some(name.to_string()));
++        self.dirty = true;
++    }
++
++    fn stop_move(&mut self) {
++        self.moving = None;
++        self.home.set_moving(None);
++        self.dirty = true;
++    }
++
++    fn move_key(&mut self, k: &Key) {
++        if k.state == State::Release {
++            return;
++        }
++        let Some(key) = self.moving.clone() else {
++            return;
++        };
++        if let Some(n) = k.nav(true) {
++            let (dx, dy) = match n {
++                keys::Nav::Up => (0, -1),
++                keys::Nav::Down => (0, 1),
++                keys::Nav::Left => (-1, 0),
++                keys::Nav::Right => (1, 0),
++            };
++            let d = self.home.move_step(dx, dy);
++            let level = self.home.level_keys();
++            if let Some(pins) = apps::move_in_level(&self.pins, &level, &key, d) {
++                match apps::save_pins(&pins) {
++                    Ok(()) => {
++                        self.pins = pins;
++                        self.rescan();
++                        self.home.select_key(&key);
++                        self.sound(Sound::Move);
++                    }
++                    Err(e) => self.toast(format!("Couldn't save the pins: {e}")),
++                }
++            }
++            self.dirty = true;
++            return;
++        }
++        if k.state == State::Press && (k.is(code::ENTER) || k.is(code::ESC) || k.ch == Some('m')) {
++            self.stop_move();
++        }
++    }
++
+     fn folder_card_key(&mut self, k: &Key) {
+         let Some(card) = self.home_menu.as_mut().and_then(|m| m.card.as_mut()) else {
+             return;
+@@ -5771,9 +5950,13 @@ impl Shell {
+                 self.dirty = true;
+             }
+             folder_card::Action::Save(name) => {
+-                let file = card.file.clone();
++                let (file, kind) = (card.file.clone(), card.kind);
+                 self.home_menu = None;
+-                self.set_folder(&file, &name);
++                match kind {
++                    folder_card::Kind::Folder => self.set_folder(&file, &name),
++                    folder_card::Kind::RenameApp => self.rename_app(&file, &name),
++                    folder_card::Kind::RenameFolder => self.rename_folder(&file, &name),
++                }
+             }
+         }
+     }
+@@ -6734,6 +6917,9 @@ impl Shell {
+         }
+         if self.screen == Screen::Home && self.power.is_none() {
+             self.draw_menu();
++            if self.keys_help {
++                crate::keys_card::draw(&mut self.canvas, &t);
++            }
+         }
+         drop(dock);
+         drop(cards);
+@@ -7441,10 +7627,13 @@ mod tests {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum MenuAct {
+     Pin,
++    Move,
++    Rename,
+     Folder,
+     Layout,
+     Sort,
+     Find,
++    Keys,
+     /// Switch apps left the menu for this: it has 4 and Fn+Tab.
+     Notices,
+     Lock,
+@@ -7453,12 +7642,15 @@ enum MenuAct {
+ 
+ impl MenuAct {
+     /// The rows, top to bottom.
+-    const ALL: [MenuAct; 8] = [
++    const ALL: [MenuAct; 11] = [
+         MenuAct::Pin,
++        MenuAct::Move,
++        MenuAct::Rename,
+         MenuAct::Folder,
+         MenuAct::Layout,
+         MenuAct::Sort,
+         MenuAct::Find,
++        MenuAct::Keys,
+         MenuAct::Notices,
+         MenuAct::Lock,
+         MenuAct::Power,
+-- 
+2.56.1
+

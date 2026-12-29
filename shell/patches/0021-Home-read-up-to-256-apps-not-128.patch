@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:18:09 -0800
+Subject: [PATCH] Home: read up to 256 apps, not 128
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-core/src/apps.rs | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/crates/gh0st-core/src/apps.rs b/crates/gh0st-core/src/apps.rs
+index fc3619a..4a6bd9f 100644
+--- a/crates/gh0st-core/src/apps.rs
++++ b/crates/gh0st-core/src/apps.rs
+@@ -7,8 +7,9 @@ use crate::desktop::{self, DesktopEntry};
+ use std::collections::HashMap;
+ use std::path::{Path, PathBuf};
+ 
+-/// Stock caps the list at 128 desktop apps.
+-pub const MAX_APPS: usize = 128;
++/// Stock caps the list at 128 desktop apps; we read 256 (raise it again
++/// near the limit, or port upstream 2bde0fc, which has none).
++pub const MAX_APPS: usize = 256;
+ 
+ pub struct Dirs {
+     /// Ours, scanned first: Settings, the Store entry.
+-- 
+2.56.1
+

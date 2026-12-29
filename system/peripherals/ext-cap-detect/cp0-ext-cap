@@ -1,0 +1,26 @@
+#!/bin/sh
+# cp0-ext-cap -- which EXT cap is clipped on, so the GPS/LoRa stack runs ONLY with
+# the LoRa cap and the Hydra cap's nRF24/CC1101 pins (GPIO22/23/26, G14/15) stay
+# free otherwise. One EXT cap fits at a time; they contend for the same pins.
+#
+#   cp0-ext-cap type        -> prints: lora | other
+#   cp0-ext-cap is lora      -> exit 0 if the LoRa cap is present, else 1
+#   cp0-ext-cap is other     -> exit 0 if NOT the LoRa cap (Hydra or none)
+#
+# Detection: the Cap LoRa-1262 carries a PI4IOE5V6408 I/O-expander at I2C 0x43
+# (its antenna RF-switch); the Hydra (CC1101+nRF24) is SPI-only, no I2C chip. So
+# a device answering at 0x43 on i2c-1 == the LoRa cap is in. (meshtasticd's
+# lora-power step re-initialises that expander anyway, so probing it is safe.)
+detect() {
+    if command -v i2cget >/dev/null 2>&1 && i2cget -y 1 0x43 >/dev/null 2>&1; then
+        echo lora
+    else
+        echo other
+    fi
+}
+
+case "$1" in
+    type) detect ;;
+    is)   [ "$(detect)" = "$2" ] ;;
+    *)    echo "usage: cp0-ext-cap type | is <lora|other>" >&2; exit 2 ;;
+esac

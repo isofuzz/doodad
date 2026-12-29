@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 18:33:02 -0800
+Subject: [PATCH] Text home: underline the bottom row's selection
+
+The grid runs into the hint strip, but drawing was clipped to the body
+and the strip was cleared after, so the bottom row lost its underline.
+Clear and clip to the body plus the strip. The underline also used
+clear(), which paints the wallpaper when one is set: use fill().
+Adds a home-text-bottom mockup.
+---
+ crates/gh0st-shell/examples/mockups.rs | 13 +++++++++++++
+ crates/gh0st-shell/src/home.rs         | 24 +++++++++++++++---------
+ 2 files changed, 28 insertions(+), 9 deletions(-)
+
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index 21ce244..54bdb95 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -156,6 +156,18 @@ fn home(t: &Theme, stock: Option<&Path>, layout: Layout, search: Option<&str>) -
+     c
+ }
+ 
++/// Text home with the selection on the bottom row: its underline sits low,
++/// where the hint strip would be.
++fn home_text_bottom(t: &Theme, stock: Option<&Path>) -> Canvas {
++    let mut h = Home::new(entries(t, stock), &pins(), Layout::Text, t);
++    h.select(7);
++    let apps = open_apps(t, stock, 2);
++    let d = dock(t, &apps);
++    let mut c = new_canvas(t);
++    h.draw(&mut c, t, &status(&d, Some(0), ""), 0);
++    c
++}
++
+ /// Search with the caret moved back into the query, to fix a letter.
+ fn home_caret(t: &Theme, stock: Option<&Path>) -> Canvas {
+     let mut h = Home::new(entries(t, stock), &pins(), Layout::List, t);
+@@ -566,6 +578,7 @@ fn scenes(palette: theme::Palette, stock: Option<&Path>, all: bool) -> Vec<(&'st
+         let mut scenes: Vec<(&str, Canvas)> = vec![
+             ("home-grid", home(&t, stock, Layout::Grid, None)),
+             ("home-text", home(&t, stock, Layout::Text, None)),
++            ("home-text-bottom", home_text_bottom(&t, stock)),
+             ("home-list", home(&t, stock, Layout::List, None)),
+             ("home-row", home(&t, stock, Layout::Row, None)),
+             ("home-folders", folders(&t, stock, Layout::Grid, false)),
+diff --git a/crates/gh0st-shell/src/home.rs b/crates/gh0st-shell/src/home.rs
+index 09b2985..573203d 100644
+--- a/crates/gh0st-shell/src/home.rs
++++ b/crates/gh0st-shell/src/home.rs
+@@ -184,7 +184,7 @@ fn text_tile(
+     let y = r.y + (r.h + f.cap()) / 2;
+     f.draw_elided(c, x, y, &label, max, ink);
+     if selected {
+-        c.clear(Rect::new(x, y + 4, tw, 2), ink);
++        c.fill(Rect::new(x, y + 4, tw, 2), ink);
+     }
+ }
+ 
+@@ -1103,7 +1103,17 @@ impl Home {
+     }
+ 
+     pub fn draw(&self, c: &mut Canvas, t: &Theme, status: &Status, now: u64) {
+-        c.clear(widgets::body(t), t.c.bg);
++        // Text home has no action bar, so its grid runs down into the hint
++        // strip: clear and clip to the body plus the strip. Clipped to the
++        // body alone, the bottom row's underline (below the body) was cut off
++        // and then wiped. Clearing the strip here also drops the switcher's
++        // or power dialog's leftover chips there.
++        let area = if self.layout == Layout::Text {
++            Rect::new(0, t.m.bar_h, t.m.width, t.m.height - t.m.bar_h)
++        } else {
++            widgets::body(t)
++        };
++        c.clear(area, t.c.bg);
+         match self.open.as_deref().filter(|_| self.mode == Mode::Nav) {
+             Some(name) => {
+                 let bar = Status {
+@@ -1128,7 +1138,7 @@ impl Home {
+             let msg = format!("No app matches \u{201c}{}\u{201d}", self.query.text());
+             widgets::text_centre(c, t.f.body, widgets::content(t), &msg, t.c.muted);
+         } else {
+-            let old = c.set_clip(widgets::body(t));
++            let old = c.set_clip(area);
+             // A long name slides once the selection rests and nothing
+             // covers home.
+             let glides = self.anim.is_some_and(|a| !a.done(now));
+@@ -1148,12 +1158,8 @@ impl Home {
+             Mode::Nav => {
+                 // Text home is bare: no bottom action bar (the user's "no
+                 // strip" ask). Nav keys still work; the menu opens on 8.
+-                // The strip is still cleared: the body clear above skips it,
+-                // and the switcher's or power dialog's chips would stay.
+-                if self.layout == Layout::Text {
+-                    let h = t.m.hint_h;
+-                    c.clear(Rect::new(0, t.m.height - h, t.m.width, h), t.c.bg);
+-                } else {
++                // Its strip was cleared with the body above.
++                if self.layout != Layout::Text {
+                     widgets::action_bar(c, t, &chips(false, self.open.is_some()));
+                 }
+                 // Which page of the grid: a scrollbar in the right margin, as
+-- 
+2.56.1
+

@@ -1,0 +1,469 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:35:11 -0800
+Subject: [PATCH] shell: the lock asks doodad-lock (passphrase after restart,
+ PIN after); keyring stays open
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-shell/src/run.rs         | 147 +++++++++++++++++++++--
+ crates/gh0st/tests/doodad_lock_sim.rs | 166 ++++++++++++++++++++++++++
+ 2 files changed, 303 insertions(+), 10 deletions(-)
+ create mode 100644 crates/gh0st/tests/doodad_lock_sim.rs
+
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index 3e8505f..4697b2c 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -249,8 +249,16 @@ enum JobKind {
+     /// `gh0st-helper drive mount NAME`.
+     DriveMount(String),
+     DriveTidy,
++    /// `doodad-lock status`: what the lock field asks for.
++    LockStatus,
++    /// `doodad-lock lock`: the device locked.
++    LockTell,
+ }
+ 
++/// doodad's unlock service's client. Without it the field asks the
++/// account password, checked by `unix_chkpwd`, as before.
++const DOODAD_LOCK: &str = "/usr/bin/doodad-lock";
++
+ /// Where keys come from: the keyboard, or a script in `--sim`.
+ enum Input {
+     Device(evdev::Device),
+@@ -390,6 +398,8 @@ struct Shell {
+     remote_check: Option<i32>,
+     /// This check already ran a second time.
+     check_retried: bool,
++    /// The running check is `doodad-lock unlock`'s, not `unix_chkpwd`'s.
++    check_doodad: bool,
+     tries: Tries,
+     /// Where the try count is kept, so a restarted shell still waits.
+     tries_path: Option<PathBuf>,
+@@ -746,6 +756,7 @@ impl Shell {
+             check_pid: 0,
+             remote_check: None,
+             check_retried: false,
++            check_doodad: false,
+             tries: Tries::default(),
+             tries_path: None,
+             // SAFETY: getuid has no failure mode.
+@@ -955,6 +966,9 @@ impl Shell {
+                     .ok()
+                     .then(|| password::parse_status(&j.output()))
+                     .flatten();
++                if self.doodad() {
++                    self.account = Some(Account::Password);
++                }
+                 if self.debug {
+                     eprintln!("gh0st shell: account {:?}", self.account);
+                 }
+@@ -970,7 +984,11 @@ impl Shell {
+                 self.dirty = true;
+             }
+             JobKind::Chkpwd => {
+-                let result = password::chkpwd_result(j.code());
++                let (mut result, by_pin, pin_off) = if self.check_doodad {
++                    doodad_result(j.code())
++                } else {
++                    (password::chkpwd_result(j.code()), false, false)
++                };
+                 if self.debug {
+                     eprintln!("gh0st shell: password {result:?}");
+                 }
+@@ -991,10 +1009,25 @@ impl Shell {
+                     self.run_check(input);
+                     return;
+                 }
++                // doodad never lets a broken check in: there is no shadow
++                // password to fall back on, and SSH is the way to mend it.
++                if result == password::Check::Broken && self.check_doodad {
++                    self.tries.fails = self.tries.fails.saturating_sub(1);
++                    self.toast("The lock service isn't answering");
++                    result = password::Check::Wrong;
++                }
++                if pin_off {
++                    self.pin_off = true;
++                    self.secret = lock::Secret::Passphrase;
++                }
++                if result == password::Check::Right && !by_pin && self.check_doodad {
++                    self.pin_off = false;
++                    self.probe_lock();
++                }
+                 if let Some(mut input) = self.check_input.take() {
+                     // Only a password the system agreed to opens the vault,
+                     // and it goes before the app comes back.
+-                    if result == password::Check::Right && current {
++                    if result == password::Check::Right && current && !by_pin {
+                         let pw = input.strip_suffix(&[0]).unwrap_or(&input).to_vec();
+                         let mut m = ToDaemon::Unlock { pw };
+                         self.unlock_sent |= self.services.tell(&m);
+@@ -1004,7 +1037,7 @@ impl Shell {
+                 }
+                 // A password the system refused stays out: if the vault took
+                 // it meanwhile, the device is still locked, so is the vault.
+-                if result == password::Check::Wrong && current {
++                if result == password::Check::Wrong && current && !self.doodad() {
+                     self.services.tell(&ToDaemon::Lock);
+                     self.keyring_open = false;
+                 }
+@@ -1060,6 +1093,23 @@ impl Shell {
+                 self.drives.tidied();
+                 self.scan_drives();
+             }
++            JobKind::LockStatus => {
++                let (secret, pin_off) = match j.ok() {
++                    true => parse_lock_status(&j.output()),
++                    false => (lock::Secret::Password, false),
++                };
++                if self.debug {
++                    eprintln!("gh0st shell: doodad-lock {secret:?} pin_off={pin_off}");
++                }
++                self.secret = secret;
++                self.pin_off = pin_off;
++                // doodad keeps no password in shadow: the daemon checks.
++                if self.doodad() {
++                    self.account = Some(Account::Password);
++                }
++                self.dirty = true;
++            }
++            JobKind::LockTell => {}
+         }
+     }
+ 
+@@ -1428,6 +1478,10 @@ impl Shell {
+             return;
+         }
+         self.apps_locked = locked;
++        // doodad: what runs now keeps sudo; anything new needs the PIN.
++        if locked && let Some(prog) = self.doodad_prog() {
++            self.start_job(JobKind::LockTell, &[&prog, "lock"]);
++        }
+         for t in self.tasks.iter() {
+             if let Some(l) = t.link.as_ref().filter(|_| t.link_v >= 3) {
+                 l.send(&["lock", if locked { "1" } else { "0" }]);
+@@ -1975,6 +2029,29 @@ impl Shell {
+         }
+         let prog = self.test_prog("GH0ST_PASSWD", "passwd");
+         self.probing = self.start_job(JobKind::Passwd, &[&prog, "-S"]);
++        self.probe_lock();
++    }
++
++    /// doodad-lock's client, when it is installed (or a sim names one).
++    fn doodad_prog(&self) -> Option<String> {
++        if self.sim {
++            return std::env::var("GH0ST_DOODAD_LOCK").ok();
++        }
++        Path::new(DOODAD_LOCK)
++            .exists()
++            .then(|| DOODAD_LOCK.to_string())
++    }
++
++    /// doodad: the passphrase or the PIN, and the keyring kept open from
++    /// the first unlock to power-off.
++    fn doodad(&self) -> bool {
++        self.secret != lock::Secret::Password
++    }
++
++    fn probe_lock(&mut self) {
++        if let Some(prog) = self.doodad_prog() {
++            self.start_job(JobKind::LockStatus, &[&prog, "status"]);
++        }
+     }
+ 
+     /// What stock APPLaunch did at boot, and every stock app does at start:
+@@ -2664,7 +2741,7 @@ impl Shell {
+             }
+             self.lock_apps(true);
+         }
+-        if self.keyring_lock_at().is_some_and(|t| now >= t) {
++        if self.keyring_lock_at().is_some_and(|t| now >= t) && !self.doodad() {
+             self.services.tell(&ToDaemon::Lock);
+             self.keyring_open = false;
+             self.unlock_sent = false;
+@@ -3398,14 +3475,16 @@ impl Shell {
+         }
+         // Nothing queued before the lock may run past it.
+         self.pending = None;
+-        self.services.tell(&ToDaemon::Lock);
++        if !self.doodad() {
++            self.services.tell(&ToDaemon::Lock);
++            self.keyring_open = false;
++        }
+         self.lock_apps(true);
+         // What was copied may be a password: it goes with the lock, unless
+         // Settings keeps it.
+         if self.config.get_bool(config::key::CLIPBOARD_KEEP) != Some(true) {
+             self.services.say_session(&["clipboard-clear"]);
+         }
+-        self.keyring_open = false;
+         self.unlock_sent = false;
+         self.screen = Screen::Locked;
+         self.lock.rest();
+@@ -3466,8 +3545,10 @@ impl Shell {
+     fn lock_in_dark(&mut self) {
+         self.lock_secure = true;
+         self.lock_apps(true);
+-        self.services.tell(&ToDaemon::Lock);
+-        self.keyring_open = false;
++        if !self.doodad() {
++            self.services.tell(&ToDaemon::Lock);
++            self.keyring_open = false;
++        }
+         self.unlock_sent = false;
+     }
+ 
+@@ -3587,7 +3668,8 @@ impl Shell {
+     /// daemon opens an existing vault only, and only on its own tag.
+     fn try_vault(&mut self, pw: Vec<u8>) {
+         let mut m = ToDaemon::Try { pw };
+-        if !self.keyring_open {
++        // A PIN never opens the vault: it opened at the first unlock.
++        if !self.keyring_open && self.secret != lock::Secret::Pin {
+             self.services.tell(&m);
+         }
+         m.wipe();
+@@ -3599,7 +3681,13 @@ impl Shell {
+     fn run_check(&mut self, mut input: Vec<u8>) {
+         let prog = self.test_prog("GH0ST_CHKPWD", password::CHKPWD);
+         let user = self.user.clone();
+-        if self.start_job_with(JobKind::Chkpwd, &[&prog, &user, "nonull"], Some(&input)) {
++        let doodad = self.doodad_prog().filter(|_| self.doodad());
++        self.check_doodad = doodad.is_some();
++        let started = match &doodad {
++            Some(d) => self.start_job_with(JobKind::Chkpwd, &[d, "unlock"], Some(&input)),
++            None => self.start_job_with(JobKind::Chkpwd, &[&prog, &user, "nonull"], Some(&input)),
++        };
++        if started {
+             self.check_pid = self.jobs.last().map_or(0, |(_, j)| j.pid);
+             if let Some(mut old) = self.check_input.replace(input) {
+                 password::wipe(&mut old);
+@@ -3611,6 +3699,15 @@ impl Shell {
+             return self.run_check(input);
+         }
+         password::wipe(&mut input);
++        if self.check_doodad {
++            self.toast("The lock service isn't answering");
++            self.lock.checked(false, rt::now_ms());
++            self.remote_check = None;
++            self.tries.fails = self.tries.fails.saturating_sub(1);
++            self.save_tries();
++            self.dirty = true;
++            return;
++        }
+         self.tries = Tries::default();
+         self.save_tries();
+         self.unlock();
+@@ -7597,6 +7694,36 @@ fn parse_volume(s: &str) -> Option<(u8, bool)> {
+     ))
+ }
+ 
++/// `doodad-lock status`: `secret=pin unlocked=1 open=1 pin=set`. The field
++/// asks what it names; `pin=off` with the folders open means wrong PINs
++/// ran out.
++fn parse_lock_status(out: &str) -> (lock::Secret, bool) {
++    let mut secret = lock::Secret::Password;
++    let (mut open, mut off) = (false, false);
++    for w in out.split_whitespace() {
++        match w.split_once('=') {
++            Some(("secret", "pin")) => secret = lock::Secret::Pin,
++            Some(("secret", "passphrase")) => secret = lock::Secret::Passphrase,
++            Some(("open", v)) => open = v == "1",
++            Some(("pin", v)) => off = v == "off",
++            _ => {}
++        }
++    }
++    (secret, open && off && secret == lock::Secret::Passphrase)
++}
++
++/// `doodad-lock unlock`'s exit: the check, whether it was the PIN, and
++/// whether that was the last wrong PIN.
++fn doodad_result(code: Option<i32>) -> (password::Check, bool, bool) {
++    match code {
++        Some(0) => (password::Check::Right, false, false),
++        Some(10) => (password::Check::Right, true, false),
++        Some(11) => (password::Check::Wrong, false, true),
++        Some(7 | 12) => (password::Check::Wrong, false, false),
++        _ => (password::Check::Broken, false, false),
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/gh0st/tests/doodad_lock_sim.rs b/crates/gh0st/tests/doodad_lock_sim.rs
+new file mode 100644
+index 0000000..3289043
+--- /dev/null
++++ b/crates/gh0st/tests/doodad_lock_sim.rs
+@@ -0,0 +1,166 @@
++//! doodad's lock end to end: the real shell under `--sim` with a fake
++//! `doodad-lock` that logs each call and answers as told. The field goes to
++//! the daemon, never to `unix_chkpwd`, and a broken daemon lets no one in.
++
++use std::os::unix::fs::PermissionsExt;
++use std::path::{Path, PathBuf};
++use std::process::{Command, Stdio};
++
++/// `status` says `$STATUS`; `unlock` answers the nth call with the nth
++/// code in `$CODES`; `lock` is logged.
++const DOODAD: &str = r#"#!/bin/sh
++echo "doodad $1" >> "$SIM_DIR/log"
++case "$1" in
++status) echo "$STATUS" ;;
++unlock)
++    /bin/cat >/dev/null
++    n=$(/bin/cat "$SIM_DIR/n" 2>/dev/null || echo 0)
++    echo $((n + 1)) > "$SIM_DIR/n"
++    code=$(echo "$CODES" | /usr/bin/cut -d' ' -f$((n + 1)))
++    exit ${code:-0} ;;
++esac
++exit 0
++"#;
++
++const CHKPWD: &str = r#"#!/bin/sh
++/bin/cat >/dev/null
++echo "chkpwd $*" >> "$SIM_DIR/log"
++exit 0
++"#;
++
++/// doodad locks the account's shadow password: `passwd -S` says L.
++const PASSWD: &str = r#"#!/bin/sh
++echo "passwd $*" >> "$SIM_DIR/log"
++echo "me ${ACCOUNT:-L} 2026-12-24 0 99999 7 -1"
++"#;
++
++const UNLOCK: &str = "wait 600\ntab\nenter\nwait 100\ntype 4821\nenter\nwait 600\n";
++const TWICE: &str =
++    "wait 600\ntab\nenter\nwait 100\ntype 4821\nenter\nwait 600\ntype 4821\nenter\nwait 600\n";
++
++struct Run {
++    log: String,
++    stderr: String,
++}
++
++impl Run {
++    fn count(&self, what: &str) -> usize {
++        self.log.lines().filter(|l| l.starts_with(what)).count()
++    }
++
++    fn unlocks(&self) -> usize {
++        self.stderr.matches("gh0st shell: unlocked").count()
++    }
++}
++
++fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
++    let p = dir.join(name);
++    std::fs::write(&p, body).unwrap();
++    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
++    p
++}
++
++fn run(name: &str, keys: &str, status: &str, codes: &str) -> Run {
++    run_as(name, keys, status, codes, "L")
++}
++
++/// As `run`, with `passwd -S` naming `account`'s state.
++fn run_as(name: &str, keys: &str, status: &str, codes: &str, account: &str) -> Run {
++    let dir = std::env::temp_dir().join(format!("gh0st-doodad-{name}-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&dir);
++    let home = dir.join("home");
++    let config = home.join(".config/cardputerzero");
++    std::fs::create_dir_all(&config).unwrap();
++    std::fs::write(
++        config.join("config.json"),
++        "{\"gh0st\": {\"lock\": {\"password\": true}}}",
++    )
++    .unwrap();
++    for d in ["frames", "ours", "stock", "icons"] {
++        std::fs::create_dir_all(dir.join(d)).unwrap();
++    }
++    let doodad = script(&dir, "doodad-lock", DOODAD);
++    let chkpwd = script(&dir, "chkpwd", CHKPWD);
++    let passwd = script(&dir, "passwd", PASSWD);
++    let mut child = Command::new(env!("CARGO_BIN_EXE_gh0st"))
++        .args(["shell", "--sim"])
++        .arg(dir.join("frames"))
++        .env("HOME", &home)
++        .env("GH0ST_APPS_OURS", dir.join("ours"))
++        .env("GH0ST_APPS_STOCK", dir.join("stock"))
++        .env("GH0ST_ICON_ROOT", dir.join("icons"))
++        .env("GH0ST_CHKPWD", &chkpwd)
++        .env("GH0ST_PASSWD", &passwd)
++        .env("GH0ST_DOODAD_LOCK", &doodad)
++        .env("GH0ST_LOG", "debug")
++        .env("SIM_DIR", &dir)
++        .env("STATUS", status)
++        .env("CODES", codes)
++        .env("ACCOUNT", account)
++        .stdin(Stdio::piped())
++        .stdout(Stdio::null())
++        .stderr(Stdio::piped())
++        .spawn()
++        .unwrap();
++    {
++        use std::io::Write;
++        let mut stdin = child.stdin.take().unwrap();
++        stdin.write_all(keys.as_bytes()).unwrap();
++    }
++    let out = child.wait_with_output().unwrap();
++    let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
++    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
++    let _ = std::fs::remove_dir_all(&dir);
++    Run { log, stderr }
++}
++
++const PIN: &str = "secret=pin unlocked=0 open=1 pin=set";
++
++/// `passwd -S` says L here, which alone would mean "no password set":
++/// doodad's answer wins, so the field still asks and the daemon checks.
++#[test]
++fn the_pin_goes_to_the_daemon_and_unlocks() {
++    let r = run("pin", UNLOCK, PIN, "10");
++    assert_eq!(r.count("doodad unlock"), 1, "{}", r.log);
++    assert_eq!(r.count("chkpwd"), 0, "shadow is not asked: {}", r.log);
++    assert_eq!(r.unlocks(), 1, "{}", r.stderr);
++    assert!(
++        r.count("doodad lock") >= 1,
++        "the boot lock is told: {}",
++        r.log
++    );
++}
++
++#[test]
++fn a_wrong_pin_stays_locked() {
++    let r = run("wrong", UNLOCK, PIN, "7");
++    assert_eq!(r.unlocks(), 0, "{}", r.stderr);
++}
++
++#[test]
++fn a_broken_daemon_lets_no_one_in() {
++    let r = run("broken", TWICE, PIN, "2 2 2 2");
++    assert_eq!(r.unlocks(), 0, "{}", r.stderr);
++    assert!(r.count("doodad unlock") >= 2, "{}", r.log);
++}
++
++#[test]
++fn the_passphrase_after_a_restart_opens_it() {
++    let r = run(
++        "pass",
++        UNLOCK,
++        "secret=passphrase unlocked=0 open=0 pin=off",
++        "0",
++    );
++    assert_eq!(r.unlocks(), 1, "{}", r.stderr);
++    assert!(r.stderr.contains("doodad-lock Passphrase"), "{}", r.stderr);
++}
++
++#[test]
++fn a_status_naming_no_secret_falls_back_to_the_account_password() {
++    // Not doodad's, or not installed: the account password, as before.
++    let r = run_as("none", UNLOCK, "", "0", "P");
++    assert!(r.stderr.contains("doodad-lock Password"), "{}", r.stderr);
++    assert_eq!(r.count("chkpwd"), 1, "{}", r.log);
++    assert_eq!(r.count("doodad unlock"), 0, "{}", r.log);
++}
+-- 
+2.56.1
+

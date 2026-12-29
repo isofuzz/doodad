@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 16:27:31 -0800
+Subject: [PATCH] doodad-lock: an agent window, sudo free for a while after the
+ PIN once
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`doodad-lock window MINUTES < secret` (1 to 240) makes sudo free for every
+process of the user, locked or not, so agents can work without asking
+again; `window off` shuts it, and so do a daemon restart and a reboot.
+`status` gains window=SECONDS. The lock screen says "agents have sudo ·
+N min" while it's open, probing once a minute while it shows.
+---
+ crates/doodad-lock/src/main.rs         | 25 +++++++++-
+ crates/doodad-lock/src/proto.rs        | 15 +++++-
+ crates/doodad-lock/src/state.rs        | 67 ++++++++++++++++++++++++--
+ crates/gh0st-shell/examples/mockups.rs | 10 ++++
+ crates/gh0st-shell/src/run.rs          | 34 ++++++++++---
+ 5 files changed, 140 insertions(+), 11 deletions(-)
+
+diff --git a/crates/doodad-lock/src/main.rs b/crates/doodad-lock/src/main.rs
+index 15073d6..a7f6bc9 100644
+--- a/crates/doodad-lock/src/main.rs
++++ b/crates/doodad-lock/src/main.rs
+@@ -14,6 +14,10 @@
+ //! doodad-lock init < passphrase    root, once
+ //! doodad-lock pin < "pass\npin\n"  an empty PIN turns it off
+ //! doodad-lock passphrase < "cur\nnew\n"
++//! doodad-lock window MINUTES < secret   sudo free for every process of the
++//!                                  user that long (1-240), locked or not;
++//!                                  exit 0 open, 7 wrong, 2 broken
++//! doodad-lock window off           shut it now
+ //! ```
+ //!
+ //! Secrets come on stdin, never in argv: a NUL or a newline ends each one.
+@@ -57,6 +61,25 @@ fn main() {
+                 _ => EXIT_BROKEN,
+             }
+         }
++        Some("window") if args.get(1).map(String::as_str) == Some("off") => {
++            (ask(&[b"close"]).as_deref() == Some("ok")) as i32 ^ 1
++        }
++        Some("window") => match args.get(1).and_then(|m| m.parse::<u64>().ok()) {
++            Some(min) => {
++                let s = stdin_fields(1);
++                let secs = (min.saturating_mul(60)).to_string();
++                match ask(&[b"window", &s[0], secs.as_bytes()]).as_deref() {
++                    Some("right" | "pin") => 0,
++                    Some("wrong" | "off") => PAM_AUTH_ERR,
++                    Some(w) if w.starts_with("wait ") => PAM_AUTH_ERR,
++                    _ => EXIT_BROKEN,
++                }
++            }
++            None => {
++                eprintln!("usage: doodad-lock window MINUTES < secret | window off");
++                EXIT_BROKEN
++            }
++        },
+         Some(verb @ ("init" | "pin" | "passphrase")) => {
+             let n = if verb == "init" { 1 } else { 2 };
+             let s = stdin_fields(n);
+@@ -77,7 +100,7 @@ fn main() {
+         _ => {
+             eprintln!(
+                 "usage: doodad-lock daemon USER | status | unlock | lock | sudo-check | \
+-                 check-secret | init | pin | passphrase"
++                 check-secret | init | pin | passphrase | window MINUTES | window off"
+             );
+             EXIT_BROKEN
+         }
+diff --git a/crates/doodad-lock/src/proto.rs b/crates/doodad-lock/src/proto.rs
+index 477f77b..5b304c1 100644
+--- a/crates/doodad-lock/src/proto.rs
++++ b/crates/doodad-lock/src/proto.rs
+@@ -11,6 +11,8 @@
+ //! | `init` | passphrase | root | `ok` `error WHY` |
+ //! | `pin` | passphrase, pin (empty: none) | user, root | `ok` `error WHY` |
+ //! | `passphrase` | current, new | user, root | `ok` `error WHY` |
++//! | `window` | secret, seconds | user, root | as `unlock`; sudo free for that long |
++//! | `close` | | user, root | `ok`: the agent window shuts |
+ 
+ use zeroize::Zeroize;
+ 
+@@ -87,6 +89,17 @@ pub fn handle<S: Sys>(lock: &mut Lock<S>, peer: Peer, user: u32, req: &mut [u8])
+             b"pin" if b.is_empty() => done(lock.clear_pin(a)),
+             b"pin" => done(lock.set_pin(a, b)),
+             b"passphrase" => done(lock.change_passphrase(a, b)),
++            b"window" => {
++                let secs = std::str::from_utf8(b).ok().and_then(|t| t.trim().parse().ok());
++                match secs {
++                    Some(secs) => answer_word(&lock.open_window(a, secs)),
++                    None => "no".into(),
++                }
++            }
++            b"close" => {
++                lock.close_window();
++                "ok".into()
++            }
+             _ => "no".into(),
+         }
+     };
+@@ -123,7 +136,7 @@ mod tests {
+         assert_eq!(handle(&mut l, user, 1000, &mut req(&["sudo"])), "no");
+         assert_eq!(
+             handle(&mut l, user, 1000, &mut req(&["status"])),
+-            "secret=passphrase unlocked=0 open=1 pin=none"
++            "secret=passphrase unlocked=0 open=1 pin=none window=0"
+         );
+         assert_eq!(
+             handle(&mut l, user, 1000, &mut req(&["unlock", "tide lamp orbit"])),
+diff --git a/crates/doodad-lock/src/state.rs b/crates/doodad-lock/src/state.rs
+index fb9a22b..e03a461 100644
+--- a/crates/doodad-lock/src/state.rs
++++ b/crates/doodad-lock/src/state.rs
+@@ -10,6 +10,10 @@
+ //!   descend from one that ran in an app when the lock came, so a capture
+ //!   keeps going in a pocket while nothing new (SSH, a new app) gets root
+ //!   without the PIN or passphrase.
++//! - An agent window: the PIN or passphrase once makes sudo free for every
++//!   process of the user for a while (up to 4 hours), locked or not, so
++//!   agents can work without asking again. It ends by itself, on `close`,
++//!   on a restart of the daemon, or on a reboot.
+ 
+ use gh0st_core::password::lock_wait;
+ use zeroize::Zeroizing;
+@@ -18,6 +22,9 @@ use crate::seal::{self, Cost, Error, Keys, PIN_MAX, Pin};
+ 
+ /// Wrong PINs before the PIN is forgotten.
+ pub const PIN_TRIES: u32 = 5;
++/// The shortest and longest agent window, in seconds.
++pub const WINDOW_MIN: u64 = 60;
++pub const WINDOW_MAX: u64 = 4 * 3600;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum File {
+@@ -82,6 +89,8 @@ pub struct Status {
+     pub pin_set: bool,
+     /// A PIN is set but forgotten for now: the passphrase until it is typed.
+     pub pin_off: bool,
++    /// Seconds left in the agent window, 0 when shut.
++    pub window: u64,
+ }
+ 
+ impl Status {
+@@ -98,7 +107,7 @@ impl Status {
+ 
+     pub fn line(&self) -> String {
+         format!(
+-            "secret={} unlocked={} open={} pin={}\n",
++            "secret={} unlocked={} open={} pin={} window={}\n",
+             self.secret(),
+             self.unlocked as u8,
+             self.open as u8,
+@@ -106,7 +115,8 @@ impl Status {
+                 (false, _) => "none",
+                 (true, true) => "off",
+                 (true, false) => "set",
+-            }
++            },
++            self.window
+         )
+     }
+ }
+@@ -122,6 +132,8 @@ pub struct Lock<S: Sys> {
+     fails: u32,
+     last: u64,
+     grant: Vec<Proc>,
++    /// When the agent window shuts, in seconds since boot; 0 = shut.
++    window_until: u64,
+ }
+ 
+ impl<S: Sys> Lock<S> {
+@@ -137,6 +149,7 @@ impl<S: Sys> Lock<S> {
+             fails: 0,
+             last: 0,
+             grant: Vec::new(),
++            window_until: 0,
+         };
+         // A restart of the daemon starts locked, PIN forgotten: it fails
+         // towards the passphrase. The fs key may still be in from before.
+@@ -157,7 +170,27 @@ impl<S: Sys> Lock<S> {
+             unlocked: self.unlocked,
+             pin_set: self.sys.read(File::Pin).is_some(),
+             pin_off: self.pin.is_none(),
++            window: self.window_left(),
++        }
++    }
++
++    /// The agent window: right opens sudo to every process of the user
++    /// for `secs` (clamped to 1 minute .. 4 hours). The device stays as it
++    /// is, locked or not. Opening it again resets the time.
++    pub fn open_window(&mut self, typed: &[u8], secs: u64) -> Answer {
++        let a = self.check(typed);
++        if matches!(a, Answer::Right | Answer::RightPin) {
++            self.window_until = self.sys.now() + secs.clamp(WINDOW_MIN, WINDOW_MAX);
+         }
++        a
++    }
++
++    pub fn close_window(&mut self) {
++        self.window_until = 0;
++    }
++
++    pub fn window_left(&self) -> u64 {
++        self.window_until.saturating_sub(self.sys.now())
+     }
+ 
+     /// The lock screen's check: right opens the device.
+@@ -248,7 +281,7 @@ impl<S: Sys> Lock<S> {
+ 
+     /// Whether `pid` may sudo without a password.
+     pub fn sudo_ok(&self, pid: i32) -> bool {
+-        if self.unlocked {
++        if self.unlocked || self.window_left() > 0 {
+             return true;
+         }
+         let mut at = pid;
+@@ -495,6 +528,34 @@ pub mod tests {
+         assert!(!l.sudo_ok(400));
+     }
+ 
++    #[test]
++    fn the_agent_window_opens_sudo_for_a_while_then_shuts() {
++        let mut l = set_up();
++        l.sys.procs.insert(500, (22, 300));
++        l.sys.procs.insert(300, (9, 1));
++        l.unlock(PASS);
++        l.lock();
++        assert!(!l.sudo_ok(500), "locked, no window: SSH needs the PIN");
++        assert_eq!(l.open_window(b"0000", 1800), Answer::Wrong);
++        assert!(!l.sudo_ok(500), "a wrong PIN opens nothing");
++        assert_eq!(l.open_window(b"4821", 1800), Answer::RightPin);
++        assert!(l.sudo_ok(500), "the window: SSH may sudo while locked");
++        assert_eq!(l.status().window, 1800);
++        assert!(l.status().line().contains(" window=1800"));
++        assert!(!l.status().unlocked, "the device stays locked");
++        l.sys.now += 1799;
++        assert!(l.sudo_ok(500));
++        l.sys.now += 1;
++        assert!(!l.sudo_ok(500), "it shuts by itself");
++        l.open_window(b"4821", 99_999);
++        assert_eq!(l.status().window, WINDOW_MAX, "4 hours at most");
++        l.close_window();
++        assert!(!l.sudo_ok(500), "closed early");
++        assert_eq!(l.status().window, 0);
++        l.open_window(PASS, 5);
++        assert_eq!(l.status().window, WINDOW_MIN, "the passphrase works too, a minute at least");
++    }
++
+     #[test]
+     fn a_second_lock_adds_nothing() {
+         let mut l = set_up();
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index e5788d5..3add558 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -821,6 +821,16 @@ fn scenes(palette: theme::Palette, stock: Option<&Path>, all: bool) -> Vec<(&'st
+                     lock(&t, None, true, Some((Tone::Info, "No password set"))),
+                 ),
+                 ("lock-field", lock(&t, Some(0), true, None)),
++                (
++                    "lock-agent-window",
++                    lock_as(
++                        &t,
++                        "pin",
++                        None,
++                        true,
++                        Some((Tone::Warning, "agents have sudo \u{b7} 28 min")),
++                    ),
++                ),
+                 (
+                     "lock-passphrase",
+                     lock_as(
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index 1bbcf74..d4eaef7 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -579,6 +579,8 @@ struct Shell {
+     secret: lock::Secret,
+     /// Too many wrong PINs: the passphrase until it is typed.
+     pin_off: bool,
++    /// doodad: when the agent window shuts (rt::now_ms), 0 when shut.
++    agent_until: u64,
+     /// This unlock sent the keyring a password.
+     unlock_sent: bool,
+     /// Asked to open the keyring this boot already.
+@@ -869,6 +871,7 @@ impl Shell {
+             keyring_open: false,
+             secret: lock::Secret::default(),
+             pin_off: false,
++            agent_until: 0,
+             unlock_sent: false,
+             open_asked: false,
+             prompt_from: Screen::Home,
+@@ -1120,9 +1123,13 @@ impl Shell {
+             }
+             JobKind::LockStatus => {
+                 // No answer: the service is down. Closed, not open.
+-                let (secret, pin_off) = match j.ok() {
++                let (secret, pin_off, window) = match j.ok() {
+                     true => parse_lock_status(&j.output()),
+-                    false => (lock::Secret::Passphrase, false),
++                    false => (lock::Secret::Passphrase, false, 0),
++                };
++                self.agent_until = match window {
++                    0 => 0,
++                    s => rt::now_ms() + s * 1000,
+                 };
+                 if self.debug {
+                     eprintln!("gh0st shell: doodad-lock {secret:?} pin_off={pin_off}");
+@@ -2278,6 +2285,10 @@ impl Shell {
+     }
+ 
+     fn refresh_status(&mut self) {
++        // doodad: an agent window opened from afar shows within a minute.
++        if self.locked() && self.screen != Screen::Off && self.doodad() {
++            self.probe_lock();
++        }
+         let (clock, at) = rt::clock_text(self.config.clock_24h());
+         self.clock = clock;
+         self.clock_at = at;
+@@ -4384,6 +4395,9 @@ impl Shell {
+         let wait = self.tries.wait(password::boottime());
+         let pw_on = self.lock_password;
+         let wait_note = format!("Try again in {wait} s");
++        // doodad: while agents may sudo, the lock says so and for how long.
++        let agent_left = self.agent_until.saturating_sub(rt::now_ms());
++        let agent_note = format!("agents have sudo · {} min", agent_left.div_ceil(60_000));
+         let no_password = !self.lock.field_open()
+             && pw_on
+             && !self.probing
+@@ -4396,7 +4410,13 @@ impl Shell {
+             .filter(|_| self.lock_media && !self.lock.field_open() && !no_password)
+             .map(lock::playing_line);
+         let note = if !self.lock.field_open() {
+-            no_password.then_some((Tone::Info, "No password set"))
++            if no_password {
++                Some((Tone::Info, "No password set"))
++            } else if agent_left > 0 {
++                Some((Tone::Warning, agent_note.as_str()))
++            } else {
++                None
++            }
+         } else if self.lock.checking {
+             Some((Tone::Info, "Checking\u{2026}"))
+         } else if wait > 0 {
+@@ -7735,19 +7755,21 @@ fn parse_volume(s: &str) -> Option<(u8, bool)> {
+ /// `doodad-lock status`: `secret=pin unlocked=1 open=1 pin=set`. The field
+ /// asks what it names; `pin=off` with the folders open means wrong PINs
+ /// ran out.
+-fn parse_lock_status(out: &str) -> (lock::Secret, bool) {
++/// `window=N`: seconds left in the agent window.
++fn parse_lock_status(out: &str) -> (lock::Secret, bool, u64) {
+     let mut secret = lock::Secret::Password;
+-    let (mut open, mut off) = (false, false);
++    let (mut open, mut off, mut window) = (false, false, 0);
+     for w in out.split_whitespace() {
+         match w.split_once('=') {
+             Some(("secret", "pin")) => secret = lock::Secret::Pin,
+             Some(("secret", "passphrase")) => secret = lock::Secret::Passphrase,
+             Some(("open", v)) => open = v == "1",
+             Some(("pin", v)) => off = v == "off",
++            Some(("window", v)) => window = v.parse().unwrap_or(0),
+             _ => {}
+         }
+     }
+-    (secret, open && off && secret == lock::Secret::Passphrase)
++    (secret, open && off && secret == lock::Secret::Passphrase, window)
+ }
+ 
+ /// `doodad-lock unlock`'s exit: the check, whether it was the PIN, and
+-- 
+2.56.1
+

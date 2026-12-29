@@ -1,0 +1,19 @@
+#!/bin/sh
+# dpkg pre/post-invoke hook (/etc/dpkg/dpkg.cfg.d/cp0-look): snapshot the
+# home before every package change, check it after. Runs cp0-look as the
+# device user. Covers apt, dpkg -i, the Store and gh0st's update engine alike.
+# Never fails dpkg.
+#
+# The device user: CP0_LOOK_USER in /etc/default/cp0-look if set (install.sh
+# writes it), else the first normal account (uid 1000).
+[ -r /etc/default/cp0-look ] && . /etc/default/cp0-look
+u=${CP0_LOOK_USER:-$(getent passwd 1000 | cut -d: -f1)}
+[ -n "$u" ] || exit 0
+home=$(getent passwd "$u" | cut -d: -f6)
+bin=$home/.local/bin/cp0-look
+[ -x "$bin" ] || exit 0
+uid=$(id -u "$u" 2>/dev/null) || exit 0
+timeout 120 runuser -u "$u" -- env -i HOME="$home" LANG=C.UTF-8 \
+    PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$uid" \
+    "$bin" hook "${1:-post}" </dev/null >&2 || true
+exit 0

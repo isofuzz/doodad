@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:14:13 -0800
+Subject: [PATCH] Text home: 0 closes the menu it opens, an opaque keys card
+
+On the text home 8 opens an item, so the menu's hint there says 0 and 0
+closes it as 8 does. The keys card covers home instead of dimming it: the
+names faint behind it read as noise on the quiet look.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-shell/examples/mockups.rs |  2 +-
+ crates/gh0st-shell/src/home.rs         | 19 +++++++++++++++++--
+ crates/gh0st-shell/src/keys_card.rs    |  4 +++-
+ crates/gh0st-shell/src/run.rs          |  5 +++--
+ 4 files changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index 0309e78..76fcbd1 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -486,7 +486,7 @@ fn home_menu(t: &Theme, stock: Option<&Path>, sel: usize, card: Option<&str>) ->
+         row("Power", None, None, "Esc"),
+     ];
+     let top = home::menu_top(home::menu_fit(t), rows.len(), sel, 0);
+-    home::draw_menu(&mut c, t, &rows, sel, top);
++    home::draw_menu(&mut c, t, &rows, sel, top, false);
+     if let Some(name) = card {
+         gh0st_shell::folder_card::FolderCard::new("store.desktop", "Store", name).draw(&mut c, t);
+     }
+diff --git a/crates/gh0st-shell/src/home.rs b/crates/gh0st-shell/src/home.rs
+index a88b93b..8404829 100644
+--- a/crates/gh0st-shell/src/home.rs
++++ b/crates/gh0st-shell/src/home.rs
+@@ -128,7 +128,7 @@ pub fn menu_place(t: &Theme, rows: &[MenuRow], top: usize) -> MenuPlace {
+ 
+ /// Home's menu over the grid: its rows with their keys, and the menu chip
+ /// lit.
+-pub fn draw_menu(c: &mut Canvas, t: &Theme, rows: &[MenuRow], sel: usize, top: usize) {
++pub fn draw_menu(c: &mut Canvas, t: &Theme, rows: &[MenuRow], sel: usize, top: usize, text: bool) {
+     let place = menu_place(t, rows, top);
+     c.clear(widgets::body(t), t.c.bg);
+     // The chip on 8 says whose menu it is.
+@@ -150,7 +150,22 @@ pub fn draw_menu(c: &mut Canvas, t: &Theme, rows: &[MenuRow], sel: usize, top: u
+         let track = Rect::new(first.x, first.y, first.w, last.bottom() - first.y);
+         widgets::scrollbar(c, t, track, place.top, place.fit, place.total);
+     }
+-    widgets::action_bar(c, t, &chips(true, false));
++    // On the text home 8 opens an item, so 0 is the menu's key there.
++    if text {
++        let hints = [
++            widgets::Hint {
++                key: "0",
++                label: "menu",
++            },
++            widgets::Hint {
++                key: "Esc",
++                label: "close",
++            },
++        ];
++        widgets::hint_bar(c, t, &hints, None);
++    } else {
++        widgets::action_bar(c, t, &chips(true, false));
++    }
+ }
+ 
+ /// A text-home cell: just the app's name, lowercase, no icon badge. A folder
+diff --git a/crates/gh0st-shell/src/keys_card.rs b/crates/gh0st-shell/src/keys_card.rs
+index 4dd1595..8f87553 100644
+--- a/crates/gh0st-shell/src/keys_card.rs
++++ b/crates/gh0st-shell/src/keys_card.rs
+@@ -32,7 +32,9 @@ pub fn rect(t: &Theme) -> Rect {
+ 
+ pub fn draw(c: &mut Canvas, t: &Theme) {
+     c.set_clip(c.bounds());
+-    widgets::scrim(c, t, widgets::body(t));
++    // Opaque, not a scrim: home's names faintly behind the card read as noise.
++    let below = Rect::new(0, t.m.bar_h, t.m.width, t.m.height - t.m.bar_h);
++    c.fill(below, t.c.bg);
+     let body = widgets::card(c, t, rect(t), "Keys", t.c.accent);
+     let half = body.w / 2;
+     for (i, row) in ROWS.iter().enumerate() {
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index 692df2d..3f78d85 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -4196,7 +4196,8 @@ impl Shell {
+         let (sel, top) = (m.sel, m.top);
+         let rows = self.menu_rows();
+         let view = menu_view(&rows);
+-        home::draw_menu(&mut self.canvas, &t, &view, sel, top);
++        let text = self.home.layout() == Layout::Text;
++        home::draw_menu(&mut self.canvas, &t, &view, sel, top, text);
+         if let Some(card) = self.home_menu.as_ref().and_then(|m| m.card.as_ref()) {
+             card.draw(&mut self.canvas, &t);
+         }
+@@ -5739,7 +5740,7 @@ impl Shell {
+             }
+             Some(_) => None,
+             None if k.state == State::Repeat => None,
+-            None if k.is(code::ESC) || k.ch == Some('8') => {
++            None if k.is(code::ESC) || matches!(k.ch, Some('8' | '0')) => {
+                 self.home_menu = None;
+                 None
+             }
+-- 
+2.56.1
+

@@ -1,0 +1,88 @@
+#!/bin/bash
+# cp0-grove-guard: take the Grove port off the keyboard's I2C bus the moment the
+# kernel says that bus is failing.
+#
+# Why: the Grove mux (GPIO4, the grove_fun LED node) can put the Grove signal
+# pins on i2c-1, the bus of the keyboard controller, power expander, gauge, IMU,
+# RTC and codec. A Unit that drags SDA/SCL down (unpowered, half-powered, broken)
+# makes every board chip NACK: no keyboard, looks frozen, and it can persist
+# across a warm reboot. GPIO4 is a SoC pin, so it can still be dropped while
+# i2c-1 is dead. (README.md next to this file has the schematic details.)
+#
+# How: follows the kernel log (dmesg --follow-new, nothing polled, nothing
+# written on a normal day). On an error line from a board chip on i2c-1 while
+# the mux is up: mux down, unstick i2c-1 if SDA is still held (9 clocks + STOP),
+# one journal line, one Gh0st notice. Then quiet for QUIET seconds.
+SEL=/sys/class/leds/grove_fun/brightness
+QUIET=${CP0_GROVE_GUARD_QUIET:-10}
+USER_NAME=${CP0_USER:-$(getent passwd 1000 | cut -d: -f1)}
+NOTICE_DIR=/home/$USER_NAME/.local/state/gh0st/notify
+
+level() { pinctrl get "$1" 2>/dev/null | grep -q '| hi' && echo 1 || echo 0; }
+
+unstick() {  # SDA held low with SCL free: a board chip stuck mid-byte
+  [ "$(level 2)" = 1 ] && return 0
+  [ "$(level 3)" = 1 ] || return 1
+  pinctrl set 2 ip pn; pinctrl set 3 op dh
+  for _ in 1 2 3 4 5 6 7 8 9; do pinctrl set 3 dl; pinctrl set 3 dh; done
+  pinctrl set 2 op dl; pinctrl set 2 dh                 # STOP
+  pinctrl set 2,3 a0 pn
+  [ "$(level 2)" = 1 ]
+}
+
+notice() {
+  [ -d "$(dirname "$NOTICE_DIR")" ] || return 0
+  mkdir -p "$NOTICE_DIR"
+  t="$NOTICE_DIR/.gear.grove-guard"
+  printf 'title=Grove unit took down the keyboard bus\nbody=%s\ntone=info\ntime=%s\nopen=gear\n' \
+    "$1" "$(date +%s)" > "$t"
+  chown "$USER_NAME": "$NOTICE_DIR" "$t" 2>/dev/null
+  mv -f "$t" "$NOTICE_DIR/gear.grove-guard"
+}
+
+sel_down() {  # the LED node, or the raw pin if the node never appeared
+  if [ -w "$SEL" ]; then echo 0 > "$SEL"; else pinctrl set 4 op dl; fi
+}
+
+# Boot rescue (opt-in: CP0_GROVE_GUARD_BOOT_RESCUE=1). If the keyboard controller
+# or the power expander didn't bind at boot, the bus was held while they probed.
+# Mux down, unstick, then ask the drivers to probe again (the LED/rail nodes and
+# the keyboard follow the expander by themselves).
+rescue() {
+  [ -e /sys/bus/i2c/devices/1-004f/driver ] && [ -e /sys/bus/i2c/devices/1-0034/driver ] && return 0
+  sel_down; sleep 0.05; unstick
+  for pair in m5ioe1-gpio:1-004f tca8418_keypad:1-0034 bq27xxx-battery:1-0055 \
+              bmi270_i2c:1-0068 rtc-ds1307:1-0032; do
+    drv=${pair%%:*}; dev=${pair#*:}
+    [ -e /sys/bus/i2c/devices/$dev/driver ] && continue
+    [ -w /sys/bus/i2c/drivers/$drv/bind ] && echo "$dev" > /sys/bus/i2c/drivers/$drv/bind 2>/dev/null
+  done
+  if [ -e /sys/bus/i2c/devices/1-004f/driver ] && [ -e /sys/bus/i2c/devices/1-0034/driver ]; then
+    echo "cp0-grove-guard: boot rescue: Grove mux dropped, board chips bound again"
+  else
+    echo "cp0-grove-guard: boot rescue failed: unplug Grove and caps, then power-cycle"
+  fi
+}
+[ "${CP0_GROVE_GUARD_BOOT_RESCUE:-0}" = 1 ] && rescue
+
+last=0
+dmesg --follow-new --level=emerg,alert,crit,err,warn 2>/dev/null |
+while IFS= read -r line; do
+  case "$line" in
+    *" 1-0034"*|*" 1-004f"*|*" 1-0055"*|*" 1-0068"*|*" 1-0032"*|*" 1-0010"*|*bq27220*) ;;
+    *) continue ;;
+  esac
+  [ "$(cat "$SEL" 2>/dev/null)" = 0 ] && continue       # mux already down: not the Grove
+  now=$(date +%s)
+  [ $((now - last)) -lt "$QUIET" ] && continue
+  last=$now
+  sel_down
+  sleep 0.05
+  if unstick; then
+    msg="Grove switched off the bus; the keyboard should be back. Unplug the Unit, then plug it in with the port in safe."
+  else
+    msg="Grove switched off the bus but i2c-1 is still held: unplug Grove and caps, then power-cycle."
+  fi
+  echo "cp0-grove-guard: mux dropped after: ${line:0:160} | $msg"
+  notice "$msg"
+done

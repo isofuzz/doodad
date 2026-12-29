@@ -1,0 +1,164 @@
+#!/bin/sh
+# cp0-cap-mode -- switch the CardputerZero EXT/SPI0 cap between its two mutually
+# exclusive wiring modes and (safely) reboot.
+#
+# One pin, GPIO22 (EXT pin 5), is wanted by two different jobs and only one can
+# win per boot:
+#
+#   nfc   : SPI0 has a 3rd chip-select (CS2) on GPIO22 -> /dev/spidev0.2 appears,
+#           which is where the "Cap CC1101 & NFC" (U219) ST25R3916 NFC reader
+#           lives. Uses the num-cs=3 board overlay + the spidev2 overlay.
+#   lora  : GPIO22 is left as a plain GPIO, free for the LoRa-1262 cap's SX1262
+#           "Busy" line and the nRF24 "CSN". /dev/spidev0.2 goes away. Uses the
+#           num-cs=2 board overlay + the spidev2 overlay commented out.
+#
+# In BOTH modes the CC1101 sub-GHz radio (spidev0.1) and the display work; only
+# the NFC-vs-LoRa/nRF24 pin is traded. Only one EXT cap fits at a time anyway, so
+# you never actually need NFC and LoRa/nRF24 at the same instant.
+#
+# Changing mode edits /boot/firmware/config.txt + swaps the board overlay and
+# REQUIRES A REBOOT. Backups are made every time; `revert-last` undoes the most
+# recent change. Run ON THE DEVICE (ssh cardputer).
+#
+# Usage:
+#   cp0-cap-mode                 # show current mode + the tradeoff (no changes)
+#   cp0-cap-mode status          # same
+#   cp0-cap-mode nfc  [-y] [--no-reboot]   # enable spidev0.2 (NFC), reboot
+#   cp0-cap-mode lora [-y] [--no-reboot]   # free GPIO22 (LoRa/nRF24), reboot
+#   cp0-cap-mode revert-last [--no-reboot] # restore the newest config+overlay .bak
+set -eu
+
+BOOT=/boot/firmware
+CFG="$BOOT/config.txt"
+OVL="$BOOT/overlays/cardputerzero-v5-overlay.dtbo"
+SHARE=/usr/local/share/cp0-cap-mode
+ORIG="$SHARE/cardputerzero-v5-overlay-orig.dtbo"     # num-cs=3 (CS2 on GPIO22)
+NOG22="$SHARE/cardputerzero-v5-overlay-nog22.dtbo"   # num-cs=2 (GPIO22 free)
+SPIDEV2_LINE='dtoverlay=spi0-spidev2-gpio22-overlay'
+SPIDEV2_COMMENT='#dtoverlay=spi0-spidev2-gpio22-overlay  # freed GPIO22 for LoRa Busy + nRF24 CSN'
+
+say() { printf '%s\n' "$*"; }
+
+current_mode() {
+    # Live truth first (does the node exist?), then config.txt intent.
+    if [ -e /dev/spidev0.2 ]; then echo nfc; return; fi
+    if grep -qE "^${SPIDEV2_LINE}" "$CFG" 2>/dev/null; then echo nfc; return; fi
+    echo lora
+}
+
+print_status() {
+    mode=$(current_mode)
+    say "CardputerZero cap mode: ${mode}"
+    say ""
+    if [ "$mode" = nfc ]; then
+        say "  NFC mode is ACTIVE."
+        say "    /dev/spidev0.2 present  -> ST25R3916 NFC reader (Cap CC1101 & NFC) usable."
+        say "    GPIO22 is SPI0 CS2      -> LoRa-1262 Busy / nRF24 CSN are BLOCKED."
+    else
+        say "  LoRa/nRF24 mode is ACTIVE."
+        say "    GPIO22 is free          -> LoRa-1262 (meshtasticd) + nRF24 (jacker) usable."
+        say "    /dev/spidev0.2 absent   -> NFC reader on the combo cap is UNAVAILABLE."
+    fi
+    say ""
+    say "  Unaffected either way: CC1101 sub-GHz (spidev0.1) and the display."
+    say "  Only one EXT cap fits at a time, so you never need both modes at once."
+    say ""
+    say "  Switch (edits config.txt + overlay, then REBOOTS):"
+    say "    sudo cp0-cap-mode nfc     # enable the NFC reader"
+    say "    sudo cp0-cap-mode lora    # free GPIO22 for LoRa/nRF24"
+}
+
+need_root() {
+    if [ "$(id -u)" != 0 ]; then
+        say "this changes boot config; re-run with sudo:  sudo cp0-cap-mode $*"
+        exit 1
+    fi
+}
+
+confirm() {
+    [ "${ASSUME_YES:-0}" = 1 ] && return 0
+    printf '%s [y/N] ' "$1"
+    read -r ans
+    case "$ans" in y|Y|yes|YES) return 0 ;; *) say "aborted."; exit 1 ;; esac
+}
+
+backup() {
+    ts=$(date +%s)
+    cp "$CFG" "$CFG.bak-$ts"
+    cp "$OVL" "$OVL.bak-$ts"
+    say "backed up config.txt + overlay (.bak-$ts)"
+}
+
+validate_cfg() {
+    # Refuse to reboot into a config that lost the essentials.
+    f="$1"
+    grep -qE '^dtparam=spi=on' "$f" || { say "FATAL: $f lost 'dtparam=spi=on' -- not applying"; return 1; }
+    grep -qE '^dtoverlay=cardputerzero-v5-overlay' "$f" || { say "FATAL: $f lost the board overlay -- not applying"; return 1; }
+    return 0
+}
+
+set_nfc() {
+    need_root nfc
+    [ -f "$ORIG" ] || { say "FATAL: missing $ORIG (num-cs=3 overlay)"; exit 1; }
+    [ "$(current_mode)" = nfc ] && { say "already in NFC mode."; exit 0; }
+    confirm "Switch to NFC mode (enables spidev0.2, blocks LoRa/nRF24) and reboot?"
+    backup
+    cp "$ORIG" "$OVL"
+    # uncomment the spidev2 overlay line (whatever its comment form)
+    sed -i "s|^#\{1,\}${SPIDEV2_LINE}.*|${SPIDEV2_LINE}|" "$CFG"
+    grep -qE "^${SPIDEV2_LINE}" "$CFG" || printf '%s\n' "$SPIDEV2_LINE" >> "$CFG"
+    validate_cfg "$CFG" || exit 1
+    say "NFC mode staged (num-cs=3 overlay + spidev2 enabled)."
+    finish
+}
+
+set_lora() {
+    need_root lora
+    [ -f "$NOG22" ] || { say "FATAL: missing $NOG22 (num-cs=2 overlay)"; exit 1; }
+    [ "$(current_mode)" = lora ] && { say "already in LoRa/nRF24 mode."; exit 0; }
+    confirm "Switch to LoRa/nRF24 mode (frees GPIO22, drops spidev0.2) and reboot?"
+    backup
+    cp "$NOG22" "$OVL"
+    sed -i "s|^${SPIDEV2_LINE}.*|${SPIDEV2_COMMENT}|" "$CFG"
+    validate_cfg "$CFG" || exit 1
+    say "LoRa/nRF24 mode staged (num-cs=2 overlay + spidev2 commented)."
+    finish
+}
+
+revert_last() {
+    need_root revert-last
+    cfgbak=$(ls -t "$CFG".bak-* 2>/dev/null | head -1 || true)
+    ovlbak=$(ls -t "$OVL".bak-* 2>/dev/null | head -1 || true)
+    [ -n "$cfgbak" ] || { say "no config.txt backup to revert to."; exit 1; }
+    say "restoring $cfgbak"; cp "$cfgbak" "$CFG"
+    [ -n "$ovlbak" ] && { say "restoring $ovlbak"; cp "$ovlbak" "$OVL"; }
+    validate_cfg "$CFG" || exit 1
+    finish
+}
+
+finish() {
+    if [ "${NO_REBOOT:-0}" = 1 ]; then
+        say "done -- reboot to apply (sudo reboot)."
+    else
+        say "rebooting to apply..."
+        sync
+        reboot
+    fi
+}
+
+ASSUME_YES=0; NO_REBOOT=0; CMD=status
+for a in "$@"; do
+    case "$a" in
+        -y|--yes) ASSUME_YES=1 ;;
+        --no-reboot) NO_REBOOT=1 ;;
+        status|nfc|lora|revert-last) CMD=$a ;;
+        *) say "unknown arg: $a"; exit 2 ;;
+    esac
+done
+
+case "$CMD" in
+    status)      print_status ;;
+    nfc)         set_nfc ;;
+    lora)        set_lora ;;
+    revert-last) revert_last ;;
+esac

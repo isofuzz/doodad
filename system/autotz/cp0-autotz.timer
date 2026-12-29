@@ -1,0 +1,11 @@
+[Unit]
+Description=Re-check the CardputerZero timezone every few hours
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=4h
+RandomizedDelaySec=10min
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

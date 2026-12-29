@@ -1,0 +1,961 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:04:29 -0800
+Subject: [PATCH] Shell: digits open home's items, switcher as a text list
+
+Home: a digit opens the item in that place on the screen, row by row, as
+Enter would. The text home has no chips, so 1 to 9 are its nine names and
+the menu moves to 0 (8 still opens it under chips). Elsewhere a key with a
+chip over it stays the chip's: 1, 2, 3, 5, 7 and 9 pick items. A press on
+the text home's bottom row no longer hits a hidden chip.
+
+Switcher: one row an app instead of cards and meters. A filled square
+while it runs behind, hollow while paused, the lowercase name, memory
+(and CPU) on the right, reverse video for the cursor, Home first. One dim
+line for the system's CPU and memory, one hint line for the keys that
+work on that row. Up and down move it; a and l join 4 and 6 for close all
+and lock. A hold to close all shows its progress under the hint.
+
+The keys card lists 1-9, Tab and 0. New scenes: switcher-hold, home-keys.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-shell/examples/mockups.rs |  25 ++
+ crates/gh0st-shell/src/home.rs         |  63 +++-
+ crates/gh0st-shell/src/keys_card.rs    |  12 +-
+ crates/gh0st-shell/src/run.rs          |  45 ++-
+ crates/gh0st-shell/src/switcher.rs     | 450 +++++++++++--------------
+ 5 files changed, 317 insertions(+), 278 deletions(-)
+
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index b882271..0309e78 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -168,6 +168,13 @@ fn home_text_bottom(t: &Theme, stock: Option<&Path>) -> Canvas {
+     c
+ }
+ 
++/// The text home under its keys card (`?`).
++fn home_keys(t: &Theme, stock: Option<&Path>) -> Canvas {
++    let mut c = home(t, stock, Layout::Text, None);
++    gh0st_shell::keys_card::draw(&mut c, t);
++    c
++}
++
+ /// Search with the caret moved back into the query, to fix a letter.
+ fn home_caret(t: &Theme, stock: Option<&Path>) -> Canvas {
+     let mut h = Home::new(entries(t, stock), &pins(), Layout::List, t);
+@@ -264,6 +271,22 @@ fn switcher_scene(t: &Theme, stock: Option<&Path>, n: usize, at: usize) -> Canva
+     c
+ }
+ 
++/// The switcher on Home with `a` held halfway to closing every app.
++fn switcher_hold(t: &Theme, stock: Option<&Path>) -> Canvas {
++    use gh0st_shell::hold::HOLD_MS;
++    let mut s = Switcher::new(t);
++    s.set_apps(open_apps(t, stock, 2));
++    s.hold_all(code::A, 0);
++    while s.hold_at().is_some_and(|at| at <= HOLD_MS / 2) {
++        let at = s.hold_at().unwrap_or(0);
++        s.hold_tick(at);
++    }
++    let d = s.dock(t);
++    let mut c = new_canvas(t);
++    s.draw(&mut c, t, &status(&d, Some(0), ""), 0);
++    c
++}
++
+ fn terminal(t: &Theme) -> Canvas {
+     let mut c = Canvas::new(t.m.width, t.m.height);
+     let bg = hex("#0b0f0d");
+@@ -678,6 +701,8 @@ fn scenes(palette: theme::Palette, stock: Option<&Path>, all: bool) -> Vec<(&'st
+                 ("home-search-caret", home_caret(&t, stock)),
+                 ("switcher-home", switcher_scene(&t, stock, 2, 0)),
+                 ("switcher-many", switcher_scene(&t, stock, 5, 4)),
++                ("switcher-hold", switcher_hold(&t, stock)),
++                ("home-keys", home_keys(&t, stock)),
+                 ("terminal", terminal(&t)),
+                 ("low-battery", low_battery(&t, stock)),
+                 ("charging-low", charging(&t, stock, 5)),
+diff --git a/crates/gh0st-shell/src/home.rs b/crates/gh0st-shell/src/home.rs
+index 573203d..43113c2 100644
+--- a/crates/gh0st-shell/src/home.rs
++++ b/crates/gh0st-shell/src/home.rs
+@@ -730,6 +730,15 @@ impl Home {
+         true
+     }
+ 
++    /// The place on the screen digit `ch` opens, row by row from 0. The
++    /// text home has no chips, so 1 to 9 are all its nine names. Elsewhere
++    /// a key with a chip over it stays the chip's.
++    pub fn digit_slot(&self, ch: char) -> Option<usize> {
++        let d = ch.to_digit(10).filter(|&d| d > 0)? as usize;
++        let chip = (4..=8).contains(&d) && !chips(false, self.open.is_some())[d - 4].is_empty();
++        (self.layout == Layout::Text || !chip).then_some(d - 1)
++    }
++
+     /// The item under `(x, y)` as the screen lies at rest: a tile, a row,
+     /// or one of the row's three cards.
+     pub fn item_at(&self, x: i32, y: i32) -> Option<usize> {
+@@ -1157,7 +1166,7 @@ impl Home {
+             Mode::Search => widgets::search_bar(c, t, self.query.text(), self.query.caret()),
+             Mode::Nav => {
+                 // Text home is bare: no bottom action bar (the user's "no
+-                // strip" ask). Nav keys still work; the menu opens on 8.
++                // strip" ask). Nav keys still work; the menu opens on 0.
+                 // Its strip was cleared with the body above.
+                 if self.layout != Layout::Text {
+                     widgets::action_bar(c, t, &chips(false, self.open.is_some()));
+@@ -1898,6 +1907,58 @@ mod tests {
+         assert!(!two.select_on_screen(0), "nothing left of the first");
+     }
+ 
++    /// What a digit key does on home, as run.rs wires it: pick the item in
++    /// that place, then open it as Enter would.
++    fn press_digit(h: &mut Home, d: char) -> bool {
++        h.digit_slot(d).is_some_and(|n| h.select_on_screen(n))
++    }
++
++    #[test]
++    fn the_text_homes_digits_pick_its_nine_names_row_by_row() {
++        let mut h = home(&TEN, Layout::Text);
++        for (d, want) in ('1'..='9').zip(0..) {
++            assert!(press_digit(&mut h, d), "{d}");
++            assert_eq!(h.index(), want, "{d}");
++        }
++        assert_eq!(h.digit_slot('0'), None, "0 is the menu's");
++        assert_eq!(h.digit_slot('a'), None);
++        // The second page holds one name: 1 is it, 2 is nothing.
++        h.move_by(1, 0, 0);
++        assert_eq!(h.top(), 9);
++        assert!(press_digit(&mut h, '1'));
++        assert_eq!(h.index(), 9);
++        assert!(!press_digit(&mut h, '2'));
++        assert_eq!(h.index(), 9, "an empty place keeps the selection");
++    }
++
++    #[test]
++    fn a_digit_on_a_folder_opens_it_as_enter_does() {
++        let mut h = foldered(Layout::Text);
++        assert!(press_digit(&mut h, '5'));
++        assert!(h.selected().is_some_and(|e| e.is_folder));
++        assert!(h.enter_folder(0));
++        assert_eq!(names(&h), ["Camera", "Music", "Recorder"]);
++        assert!(press_digit(&mut h, '3'));
++        assert_eq!(h.selected().unwrap().name, "Recorder");
++        assert!(!press_digit(&mut h, '4'), "three apps in the folder");
++    }
++
++    #[test]
++    fn under_chips_their_keys_stay_theirs_and_the_rest_pick_items() {
++        let mut h = home(&TEN, Layout::Grid);
++        for d in ['4', '6', '8'] {
++            assert_eq!(h.digit_slot(d), None, "{d} is a chip's");
++        }
++        assert!(press_digit(&mut h, '5'));
++        assert_eq!(h.index(), 4);
++        assert!(press_digit(&mut h, '7'));
++        assert_eq!(h.index(), 6);
++        assert!(!press_digit(&mut h, '9'), "a grid page holds eight");
++        let mut l = home(&TEN, Layout::List);
++        assert!(press_digit(&mut l, '2'));
++        assert_eq!(l.index(), 1);
++    }
++
+     #[test]
+     fn a_row_step_slides_and_a_jump_lands() {
+         let mut h = home(&TEN, Layout::Row);
+diff --git a/crates/gh0st-shell/src/keys_card.rs b/crates/gh0st-shell/src/keys_card.rs
+index 4b37e3f..4dd1595 100644
+--- a/crates/gh0st-shell/src/keys_card.rs
++++ b/crates/gh0st-shell/src/keys_card.rs
+@@ -10,13 +10,15 @@ const fn h(key: &'static str, label: &'static str) -> Hint<'static> {
+     Hint { key, label }
+ }
+ 
+-/// Two columns: getting around on the left, arranging on the right.
++/// Two columns: getting around on the left, arranging on the right. A
++/// digit opens the item in its place; under chips, 4, 6 and 8 stay theirs.
++/// Pin is left to the menu, which shows its key.
+ pub const ROWS: [[Hint<'static>; 2]; 5] = [
+     [h("Enter", "open"), h("m", "move")],
+-    [h("4", "back"), h("r", "rename")],
+-    [h("s", "find"), h("o", "folder")],
+-    [h("l", "layout"), h("p", "pin")],
+-    [h("8", "menu"), h("Esc", "hold: power")],
++    [h("1-9", "nth item"), h("r", "rename")],
++    [h("Tab", "apps"), h("o", "folder")],
++    [h("s", "find"), h("l", "layout")],
++    [h("0", "menu"), h("Esc", "hold: power")],
+ ];
+ 
+ const CLOSE: [Hint<'static>; 1] = [h("Esc", "close")];
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index fcbe9d5..692df2d 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -5107,7 +5107,7 @@ impl Shell {
+         let t = self.t;
+         let (pitch, across) = match self.screen {
+             Screen::Home => self.home.pitch(),
+-            Screen::Switcher => (self.switcher.pitch(), true),
++            Screen::Switcher => (self.switcher.pitch(), false),
+             Screen::Notices => (notices::Panel::pitch(&t), false),
+             _ => return,
+         };
+@@ -5352,7 +5352,7 @@ impl Shell {
+             // Home's menu runs down the screen, whatever the layout.
+             Screen::Home if self.home_menu.is_some() => false,
+             Screen::Home => self.home.layout() == Layout::Row,
+-            Screen::Switcher => true,
++            Screen::Switcher => false,
+             Screen::Notices => false,
+             _ => return,
+         };
+@@ -5374,12 +5374,14 @@ impl Shell {
+     }
+ 
+     /// The digits are the chips' keys here, so a press on a chip is its
+-    /// key. Not where they type: search, the lock, a prompt.
++    /// key. Not where they type: search, the lock, a prompt. Not where no
++    /// chips show: the text home's bottom row and the switcher's hint line.
+     fn chips_are_keys(&self) -> bool {
+         match self.screen {
+             Screen::Home if self.menu_card() => false,
+-            Screen::Home => self.home.mode() == Mode::Nav || self.home_menu.is_some(),
+-            Screen::Switcher | Screen::Notices => true,
++            Screen::Home if self.home_menu.is_some() => true,
++            Screen::Home => self.home.mode() == Mode::Nav && self.home.layout() != Layout::Text,
++            Screen::Notices => true,
+             _ => false,
+         }
+     }
+@@ -5582,6 +5584,16 @@ impl Shell {
+             return;
+         }
+         match k.ch {
++            // A digit opens the item in its place on the screen, unless a
++            // chip shows over that key.
++            Some(d) if self.home.digit_slot(d).is_some() => {
++                if let Some(n) = self.home.digit_slot(d)
++                    && self.home.select_on_screen(n)
++                {
++                    self.dirty = true;
++                    self.open_selected();
++                }
++            }
+             Some('s' | '6') => {
+                 self.home.start_search();
+                 self.dirty = true;
+@@ -5592,7 +5604,7 @@ impl Shell {
+                 let at = 0;
+                 self.open_switcher(Back::Home, at);
+             }
+-            Some('8') => self.open_menu(0),
++            Some('8' | '0') => self.open_menu(0),
+             Some('p') => self.toggle_pin(),
+             Some('?' | 'h') => {
+                 self.keys_help = true;
+@@ -5616,10 +5628,6 @@ impl Shell {
+                 self.open_folder_card();
+             }
+             Some('l') => self.step_layout(1),
+-            // The keys over the chips are theirs; the rest open tiles.
+-            Some(d @ '1'..='3') if self.home.select_on_screen(d as usize - '1' as usize) => {
+-                self.open_selected();
+-            }
+             _ => {}
+         }
+     }
+@@ -6757,13 +6765,13 @@ impl Shell {
+         }
+         let from = self.switcher.selected();
+         match k.nav(true) {
+-            Some(keys::Nav::Left | keys::Nav::Right) => {
+-                let dx = if k.nav(true) == Some(keys::Nav::Left) {
+-                    -1
+-                } else {
+-                    1
++            // A list down the screen: left and right step it too.
++            Some(n) => {
++                let d = match n {
++                    keys::Nav::Up | keys::Nav::Left => -1,
++                    keys::Nav::Down | keys::Nav::Right => 1,
+                 };
+-                self.switcher.move_by(dx, now);
++                self.switcher.move_by(d, now);
+                 if self.switcher.selected() != from {
+                     self.sound(Sound::Move);
+                 }
+@@ -6782,10 +6790,11 @@ impl Shell {
+                     None => {}
+                 }
+             }
+-            _ if k.ch == Some('4') && k.state == State::Press => {
++            // 4 and 6 were chips over their keys; a and l are the hint's.
++            _ if matches!(k.ch, Some('4' | 'a')) && k.state == State::Press => {
+                 self.switcher.hold_all(k.code, now);
+             }
+-            _ if k.ch == Some('6') && k.state == State::Press => self.lock_now(now),
++            _ if matches!(k.ch, Some('6' | 'l')) && k.state == State::Press => self.lock_now(now),
+             _ if k.ch == Some('5') && k.state == State::Press && !self.notices.is_empty() => {
+                 self.open_notices(Screen::Switcher);
+             }
+diff --git a/crates/gh0st-shell/src/switcher.rs b/crates/gh0st-shell/src/switcher.rs
+index c3153b7..f90356d 100644
+--- a/crates/gh0st-shell/src/switcher.rs
++++ b/crates/gh0st-shell/src/switcher.rs
+@@ -1,23 +1,19 @@
+-//! The app switcher: Home, then every open app in the order they opened, as cards across the body. No snapshots: a card is the app's
+-//! badge, with a pause mark while paused, its name, and its memory, plus CPU
+-//! for an app running behind. Under the cards, the whole system's CPU and
+-//! memory as two meters.
++//! The app switcher: Home, then every open app in the order they opened, as
++//! a plain list. One row an app: a square (filled while it runs behind,
++//! hollow while paused), its name, and its memory on the right, plus CPU
++//! for an app running behind. Under the list, the whole system's CPU and
++//! memory on one dim line.
+ //! The bar's dock is the same list in the same order, and its fill follows
+ //! the cursor.
+ 
+ use crate::hold::HeldKey;
+ pub use crate::hold::HoldTick;
+ use crate::home::{self, Icon, Size};
+-use crate::motion::{self, lerp, lerp_rect};
+ use gh0st_core::usage::{AppUsage, SystemUsage};
+ use gh0st_ui::Canvas;
+ use gh0st_ui::geom::Rect;
+ use gh0st_ui::theme::Theme;
+-use gh0st_ui::widgets::{self, Card as CardView, Status, Visual};
+-
+-const GLIDE_MS: u64 = 80;
+-/// Room under the cards for the meters.
+-const STRIP_H: i32 = 20;
++use gh0st_ui::widgets::{self, Status, Visual};
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum State {
+@@ -37,81 +33,77 @@ pub struct Card {
+     pub state: State,
+ }
+ 
+-#[derive(Clone, Copy, Debug)]
+-enum Motion {
+-    Glide {
+-        from: Rect,
+-    },
+-    /// The strip moves a card; cards start `from_px` right of where they end.
+-    Scroll {
+-        from_px: i32,
+-        from: Rect,
+-    },
+-}
+-
+-type Anim = motion::Anim<Motion>;
+-
+ #[derive(Clone, Copy, Debug)]
+ struct Geo {
+-    area: Rect,
+-    card_w: i32,
+-    card_h: i32,
+-    gap: i32,
++    /// Where the rows go, inside the margins and clear of the scrollbar.
++    list: Rect,
++    row_h: i32,
+     per: usize,
++    /// The system's figures, one line at the body's foot.
++    foot: Rect,
+ }
+ 
+ impl Geo {
+     fn new(t: &Theme) -> Geo {
+-        let area = widgets::grid(t);
+-        let gap = 2 * t.m.gap;
+-        let per = t.m.cards;
+-        let card_w = (area.w - (per - 1) * gap) / per;
+-        let x = area.x + (area.w - (per * card_w + (per - 1) * gap)) / 2;
++        let body = widgets::body(t);
++        let row_h = t.m.menu_row_h;
++        let foot_h = t.m.line_h;
++        let top = body.y + t.m.grid_v;
++        let room = body.bottom() - foot_h - top;
++        let per = (room / row_h).max(1);
++        let x = body.x + t.m.margin;
++        let w = body.w - 2 * t.m.margin - t.m.scrollbar_w;
+         Geo {
+-            area: Rect::new(x, area.y + 1, area.w, area.h),
+-            card_w,
+-            card_h: area.h - STRIP_H,
+-            gap,
++            list: Rect::new(x, top, w, per * row_h),
++            row_h,
+             per: per as usize,
++            foot: Rect::new(x, body.bottom() - foot_h, w, foot_h),
+         }
+     }
+ 
+-    fn card(&self, slot: i32) -> Rect {
++    fn row(&self, slot: i32) -> Rect {
+         Rect::new(
+-            self.area.x + slot * (self.card_w + self.gap),
+-            self.area.y,
+-            self.card_w,
+-            self.card_h,
++            self.list.x,
++            self.list.y + slot * self.row_h,
++            self.list.w,
++            self.row_h,
+         )
+     }
+ }
+ 
+ pub struct Switcher {
+-    /// Open apps. Card 0, Home, is not stored.
++    /// Open apps. Row 0, Home, is not stored.
+     apps: Vec<Card>,
+     /// 0 is Home, n the nth app.
+     selected: usize,
+-    /// First card on screen.
++    /// First row on screen.
+     top: usize,
+     geo: Geo,
+-    animations: bool,
+-    anim: Option<Anim>,
+     /// The stats line per app id, formatted once per sample.
+     stats: Vec<(String, String)>,
+     meters: Option<Meters>,
+-    /// 4, or Del on Home, held to close every app.
++    /// 4, `a`, or Del on Home, held to close every app.
+     hold: HeldKey,
+-    /// How many notices wait. 0: no bell on 5.
++    /// How many notices wait. 0: 5 does nothing.
+     notices: usize,
+ }
+ 
+-/// The system's figures under the cards.
+-#[derive(Clone)]
++/// The system's figures under the list.
++#[derive(Clone, PartialEq)]
+ struct Meters {
+-    /// Text and share. Memory shows at once; CPU needs a second sample.
+-    cpu: Option<(String, f32)>,
++    /// Memory shows at once; CPU needs a second sample.
++    cpu: Option<String>,
+     ram: String,
+-    ram_share: f32,
++}
++
++impl Meters {
++    /// `cpu 7% · ram 216/352 MB`, or the memory alone before a CPU figure.
++    fn line(&self) -> String {
++        match &self.cpu {
++            Some(cpu) => format!("cpu {cpu} \u{b7} ram {}", self.ram),
++            None => format!("ram {}", self.ram),
++        }
++    }
+ }
+ 
+ impl Switcher {
+@@ -121,8 +113,6 @@ impl Switcher {
+             selected: 0,
+             top: 0,
+             geo: Geo::new(t),
+-            animations: true,
+-            anim: None,
+             stats: Vec::new(),
+             meters: None,
+             hold: HeldKey::default(),
+@@ -130,9 +120,9 @@ impl Switcher {
+         }
+     }
+ 
+-    /// New figures. Leaves the cursor and any motion alone. A paused app
+-    /// shows memory only: it uses no CPU. A figure that needs CPU waits for
+-    /// it, so a line appears whole. True if any text changed.
++    /// New figures. Leaves the cursor alone. A paused app shows memory
++    /// only: it uses no CPU. A figure that needs CPU waits for it, so a
++    /// line appears whole. True if any text changed.
+     pub fn set_usage(&mut self, apps: &[(&str, AppUsage)], system: SystemUsage) -> bool {
+         let stats: Vec<(String, String)> = apps
+             .iter()
+@@ -150,7 +140,7 @@ impl Switcher {
+             })
+             .collect();
+         let cpu = match system.cpu {
+-            Some(cpu) => Some((pct(cpu), cpu / 100.0)),
++            Some(cpu) => Some(pct(cpu)),
+             // No CPU after a gap: keep the last figure.
+             None => self.meters.as_ref().and_then(|m| m.cpu.clone()),
+         };
+@@ -161,15 +151,8 @@ impl Switcher {
+                 mb_round(system.used_kb),
+                 mb_round(system.total_kb)
+             ),
+-            ram_share: system.used_kb as f32 / system.total_kb.max(1) as f32,
+         });
+-        // Only the text decides a redraw: a bar moves less than a pixel
+-        // between two values that print the same.
+-        let text = |m: &Option<Meters>| {
+-            m.as_ref()
+-                .map(|m| (m.cpu.as_ref().map(|c| c.0.clone()), m.ram.clone()))
+-        };
+-        let changed = stats != self.stats || text(&meters) != text(&self.meters);
++        let changed = stats != self.stats || meters != self.meters;
+         self.stats = stats;
+         self.meters = meters;
+         changed
+@@ -188,12 +171,8 @@ impl Switcher {
+             .map_or("", |(_, s)| s.as_str())
+     }
+ 
+-    pub fn set_animations(&mut self, on: bool) {
+-        self.animations = on;
+-        if !on {
+-            self.anim = None;
+-        }
+-    }
++    /// The list never moves on its own: nothing to turn off.
++    pub fn set_animations(&mut self, _on: bool) {}
+ 
+     /// New app list. The cursor stays on the same app, or on Home if it went.
+     pub fn set_apps(&mut self, apps: Vec<Card>) {
+@@ -202,7 +181,6 @@ impl Switcher {
+         self.selected = keep
+             .and_then(|id| self.apps.iter().position(|c| c.id == id))
+             .map_or(0, |i| i + 1);
+-        self.anim = None;
+         self.keep_visible();
+         if self.apps.is_empty() {
+             self.hold.cancel();
+@@ -213,10 +191,9 @@ impl Switcher {
+         &self.apps
+     }
+ 
+-    /// Puts the cursor on card `n` (0 is Home), with no motion.
++    /// Puts the cursor on row `n` (0 is Home).
+     pub fn select(&mut self, n: usize) {
+         self.selected = n.min(self.apps.len());
+-        self.anim = None;
+         self.keep_visible();
+     }
+ 
+@@ -224,24 +201,24 @@ impl Switcher {
+         self.selected
+     }
+ 
+-    /// The card under `(x, y)`, 0 for Home, as the strip lies at rest.
++    /// The row under `(x, y)`, 0 for Home.
+     pub fn card_at(&self, x: i32, y: i32) -> Option<usize> {
+         (self.top..(self.top + self.geo.per).min(self.count()))
+-            .find(|&i| self.frame(i, self.top).contains(x, y))
++            .find(|&i| self.frame(i).contains(x, y))
+     }
+ 
+-    /// The first card on screen.
++    /// The first row on screen.
+     pub fn top(&self) -> usize {
+         self.top
+     }
+ 
+-    /// How far a drag goes across for one card.
++    /// How far a drag goes down for one row.
+     pub fn pitch(&self) -> i32 {
+-        self.geo.card_w + self.geo.gap
++        self.geo.row_h
+     }
+ 
+-    /// A drag moved the strip `steps` cards on from `top0`: the cursor
+-    /// stays on a card on screen. True when anything moved.
++    /// A drag moved the list `steps` rows on from `top0`: the cursor
++    /// stays on a row on screen. True when anything moved.
+     pub fn scroll_to(&mut self, top0: usize, steps: i32) -> bool {
+         let (top, sel) = (self.top, self.selected);
+         let per = self.geo.per;
+@@ -249,11 +226,7 @@ impl Switcher {
+         self.top = (top0 as i64 + steps as i64).clamp(0, last) as usize;
+         self.selected = sel.clamp(self.top, (self.top + per - 1).min(self.count() - 1));
+         self.hold.cancel();
+-        if (self.top, self.selected) != (top, sel) {
+-            self.anim = None;
+-            return true;
+-        }
+-        false
++        (self.top, self.selected) != (top, sel)
+     }
+ 
+     /// The app under the cursor, or `None` on Home.
+@@ -275,52 +248,24 @@ impl Switcher {
+         self.top = self.top.min(self.count().saturating_sub(per));
+     }
+ 
+-    fn frame(&self, index: usize, top: usize) -> Rect {
+-        self.geo.card(index as i32 - top as i32)
++    fn frame(&self, index: usize) -> Rect {
++        self.geo.row(index as i32 - self.top as i32)
+     }
+ 
+-    /// Left or right one card, no wrap.
+-    pub fn move_by(&mut self, dx: i32, now: u64) {
++    /// Up or down one row, no wrap.
++    pub fn move_by(&mut self, d: i32, _now: u64) {
+         self.hold.cancel();
+-        let (old, old_top) = (self.selected, self.top);
+-        let from = self.current_frame(now);
+         let last = self.count() - 1;
+-        self.selected = (self.selected as i64 + dx as i64).clamp(0, last as i64) as usize;
++        self.selected = (self.selected as i64 + d as i64).clamp(0, last as i64) as usize;
+         self.keep_visible();
+-        if !self.animations || self.selected == old {
+-            return;
+-        }
+-        let from = from.unwrap_or_else(|| self.frame(old, old_top));
+-        let motion = if self.top == old_top {
+-            Motion::Glide { from }
+-        } else {
+-            Motion::Scroll {
+-                from_px: (self.top as i32 - old_top as i32) * (self.geo.card_w + self.geo.gap),
+-                from,
+-            }
+-        };
+-        self.anim = Some(Anim {
+-            start: now,
+-            ms: GLIDE_MS,
+-            motion,
+-        });
+-    }
+-
+-    fn current_frame(&self, now: u64) -> Option<Rect> {
+-        let a = self.anim?;
+-        let to = self.frame(self.selected, self.top);
+-        match a.motion {
+-            Motion::Glide { from } | Motion::Scroll { from, .. } => {
+-                Some(lerp_rect(from, to, a.progress(now)))
+-            }
+-        }
+     }
+ 
+-    pub fn next_frame(&self, now: u64) -> Option<u64> {
+-        self.anim.map(|a| a.next_frame(now))
++    /// Nothing moves on its own.
++    pub fn next_frame(&self, _now: u64) -> Option<u64> {
++        None
+     }
+ 
+-    /// How many notices wait: chip 5 opens them. 0 hides it.
++    /// How many notices wait: 5 opens them while there are any.
+     pub fn set_notices(&mut self, n: usize) {
+         self.notices = n;
+     }
+@@ -355,13 +300,9 @@ impl Switcher {
+         self.hold.tick(now)
+     }
+ 
+-    pub fn settle(&mut self, now: u64) {
+-        if self.anim.is_some_and(|a| a.done(now)) {
+-            self.anim = None;
+-        }
+-    }
++    pub fn settle(&mut self, _now: u64) {}
+ 
+-    /// The bar's dock for this list, in the same order as the cards.
++    /// The bar's dock for this list, in the same order as the rows.
+     pub fn dock<'a>(&'a self, t: &Theme) -> Vec<Visual<'a>> {
+         self.apps
+             .iter()
+@@ -369,121 +310,106 @@ impl Switcher {
+             .collect()
+     }
+ 
+-    pub fn draw(&self, c: &mut Canvas, t: &Theme, status: &Status, now: u64) {
+-        c.clear(widgets::body(t), t.c.bg);
++    pub fn draw(&self, c: &mut Canvas, t: &Theme, status: &Status, _now: u64) {
++        c.clear(
++            Rect::new(0, t.m.bar_h, t.m.width, t.m.height - t.m.bar_h),
++            t.c.bg,
++        );
+         widgets::status_bar(c, t, status);
+-        let to = self.frame(self.selected, self.top);
+-        let (frame, offset) = match self.anim {
+-            Some(a) => match a.motion {
+-                Motion::Glide { from } => (lerp_rect(from, to, a.progress(now)), 0),
+-                Motion::Scroll { from_px, from } => {
+-                    let p = a.progress(now);
+-                    (lerp_rect(from, to, p), lerp(from_px, 0, p))
+-                }
+-            },
+-            None => (to, 0),
+-        };
+-        let old = c.set_clip(widgets::body(t));
+-        widgets::selection(c, t, frame);
+-        // One card past each edge, so a scroll never shows a gap.
+-        for slot in -1..=self.geo.per as i32 {
+-            let index = self.top as i32 + slot;
+-            if index < 0 || index as usize >= self.count() {
+-                continue;
+-            }
+-            let r = self.geo.card(slot);
+-            let r = Rect::new(r.x + offset, r.y, r.w, r.h);
+-            let index = index as usize;
+-            let card = match index.checked_sub(1).map(|i| &self.apps[i]) {
+-                None => CardView {
+-                    label: "Home",
+-                    note: "",
+-                    // An empty line, so every badge sits on one row.
+-                    stats: Some(""),
+-                    paused: false,
+-                    visual: Visual::System {
+-                        icon: widgets::LOGO,
+-                    },
+-                },
+-                Some(app) => CardView {
+-                    label: &app.name,
+-                    note: match app.state {
+-                        State::Closing => "Closing\u{2026}",
+-                        _ => "",
+-                    },
+-                    stats: Some(self.stats_of(&app.id)),
+-                    paused: app.state == State::Paused,
+-                    visual: home::visual(t, &app.icon, &app.name, Size::Large),
+-                },
+-            };
+-            widgets::card_content(c, t, r, &card, index == self.selected);
++        let end = (self.top + self.geo.per).min(self.count());
++        for index in self.top..end {
++            self.draw_row(c, t, index);
+         }
+-        c.set_clip(old);
+-        self.meters(c, t);
+-        widgets::action_bar(c, t, &self.chips());
+-    }
+-
+-    /// The chips over keys 4 to 8.
+-    fn chips(&self) -> [widgets::Chip<'static>; 5] {
+-        // 8 closes the app in front of you, at once; 4 held closes them
+-        // all. At the two ends, so neither is pressed for the other, and
+-        // nothing sits next to Close. 6 locks in the middle. The switcher
+-        // has no menu, so 8 is free, and Esc alone goes back, so 4 is.
+-        use widgets::{Chip, Look};
+-        let none = Chip::default();
+-        let danger = |icon, word| Chip {
+-            icon,
+-            word,
+-            look: Look::Danger,
+-        };
+-        let close = if self.selected > 0 {
+-            danger("circle-x", "Close")
++        widgets::scrollbar(c, t, self.geo.list, self.top, self.geo.per, self.count());
++        if let Some(m) = &self.meters {
++            widgets::text_in(c, t.f.small, self.geo.foot, &m.line(), t.c.muted);
++        }
++        self.draw_hint(c, t);
++    }
++
++    /// One row: reverse video when selected. Home has no square and no
++    /// figure; it is where Enter goes back to.
++    fn draw_row(&self, c: &mut Canvas, t: &Theme, index: usize) {
++        let r = self.frame(index);
++        let selected = index == self.selected;
++        let (ink, dim) = if selected {
++            c.fill(r, t.c.fg);
++            (t.c.bg, t.c.bg)
+         } else {
+-            none
+-        };
+-        let all = match self.hold.fill() {
+-            _ if self.apps.is_empty() => none,
+-            Some(pc) => Chip {
+-                look: Look::Hold(pc),
+-                ..danger("copy-x", "All")
+-            },
+-            None => danger("copy-x", "All"),
++            (t.c.fg, t.c.muted)
+         };
+-        let lock = Chip {
+-            icon: "lock",
+-            word: "Lock",
+-            look: Look::Normal,
++        let pad = t.m.pad / 2;
++        let sq = t.f.small.cap() - 2;
++        let name_x = r.x + pad + sq + t.m.pad;
++        let (name, right, state) = match index.checked_sub(1).map(|i| &self.apps[i]) {
++            None => ("home".to_string(), String::new(), None),
++            Some(app) => {
++                let right = match app.state {
++                    State::Closing => "closing".to_string(),
++                    _ => self.stats_of(&app.id).to_string(),
++                };
++                (app.name.to_lowercase(), right, Some(app.state))
++            }
+         };
+-        // 5 opens the notifications, while there are any: a bell alone,
+-        // as the top bar already counts them.
+-        let bell = if self.notices == 0 {
+-            none
++        if let Some(state) = state {
++            let y = r.y + (r.h - sq) / 2;
++            square(c, Rect::new(r.x + pad, y, sq, sq), state, ink, dim);
++        }
++        let right_w = t.f.small.measure(&right);
++        let name_w = r.right() - pad - name_x - right_w - if right_w > 0 { t.m.pad } else { 0 };
++        let ink_name = if state == Some(State::Closing) {
++            dim
+         } else {
+-            Chip {
+-                icon: "bell",
+-                word: "",
+-                look: Look::Normal,
+-            }
++            ink
+         };
+-        [all, bell, lock, none, close]
++        widgets::text_in(
++            c,
++            t.f.body,
++            Rect::new(name_x, r.y, name_w.max(0), r.h),
++            &name,
++            ink_name,
++        );
++        if right_w > 0 {
++            widgets::text_right(c, t.f.small, r.right() - pad, r, &right, dim);
++        }
+     }
+ 
+-    /// CPU and memory, side by side across the cards' width. The top bar's
+-    /// dock marks the selected app, so no dots are needed here.
+-    fn meters(&self, c: &mut Canvas, t: &Theme) {
+-        let Some(m) = &self.meters else {
++    /// The keys that work on the row under the cursor, as one dim line. A
++    /// hold to close every app shows its progress under it instead.
++    fn draw_hint(&self, c: &mut Canvas, t: &Theme) {
++        let strip = Rect::new(0, t.m.height - t.m.hint_h, t.m.width, t.m.hint_h);
++        c.clear(strip, t.c.bg);
++        let text = Rect::new(t.m.pad, strip.y, strip.w - 2 * t.m.pad, strip.h);
++        if let Some(pc) = self.hold.fill() {
++            widgets::text_in(c, t.f.mono, text, "keep holding to close all", t.c.fg);
++            let w = text.w * pc.min(100) as i32 / 100;
++            c.fill(Rect::new(text.x, strip.bottom() - 2, w, 2), t.c.fg);
+             return;
+-        };
+-        let (first, last) = (self.geo.card(0), self.geo.card(self.geo.per as i32 - 1));
+-        let y = first.bottom() + 3;
+-        let h = self.geo.area.bottom() - 1 - y;
+-        let w = (last.right() - first.x - self.geo.gap) / 2;
+-        let left = Rect::new(first.x, y, w, h);
+-        let right = Rect::new(last.right() - w, y, w, h);
+-        // Before its first figure, the CPU meter is an empty track.
+-        let (cpu, share) = m.cpu.as_ref().map_or(("", 0.0), |(s, f)| (s.as_str(), *f));
+-        widgets::meter(c, t, left, "CPU", cpu, share);
+-        widgets::meter(c, t, right, "RAM", &m.ram, m.ram_share);
++        }
++        widgets::text_in(c, t.f.mono, text, self.hint(), t.c.muted);
++    }
++
++    fn hint(&self) -> &'static str {
++        match self.selected {
++            0 if self.apps.is_empty() => "enter home \u{b7} l lock \u{b7} esc back",
++            0 => "enter home \u{b7} hold a close all \u{b7} esc back",
++            _ => "enter open \u{b7} del close \u{b7} l lock \u{b7} esc back",
++        }
++    }
++}
++
++/// An app's state as a square: filled while it runs behind, hollow while
++/// paused or closing.
++fn square(c: &mut Canvas, r: Rect, state: State, ink: gh0st_ui::Color, dim: gh0st_ui::Color) {
++    match state {
++        State::Running => c.fill(r, ink),
++        State::Paused | State::Closing => {
++            let col = if state == State::Closing { dim } else { ink };
++            c.fill(Rect::new(r.x, r.y, r.w, 1), col);
++            c.fill(Rect::new(r.x, r.bottom() - 1, r.w, 1), col);
++            c.fill(Rect::new(r.x, r.y, 1, r.h), col);
++            c.fill(Rect::new(r.right() - 1, r.y, 1, r.h), col);
++        }
+     }
+ }
+ 
+@@ -524,18 +450,26 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn waiting_notices_show_a_bell_on_5_not_a_count() {
+-        let mut s = switcher(&["a"]);
+-        assert!(s.chips()[1].is_empty());
+-        s.set_notices(3);
+-        let bell = s.chips()[1];
+-        assert_eq!((bell.icon, bell.word), ("bell", ""));
+-        s.set_notices(0);
+-        assert!(s.chips()[1].is_empty());
++    fn the_hint_names_the_keys_of_the_row_under_the_cursor() {
++        let mut s = switcher(&[]);
++        assert!(!s.hint().contains("close"), "nothing to close");
++        s.set_apps(vec![card("a")]);
++        assert!(s.hint().contains("hold a close all"));
++        s.select(1);
++        assert!(s.hint().contains("del close"));
++        let t = Theme::default();
++        for at in [0, 1] {
++            s.select(at);
++            assert!(
++                t.f.mono.measure(s.hint()) <= t.m.width - 2 * t.m.pad,
++                "{}",
++                s.hint()
++            );
++        }
+     }
+ 
+     #[test]
+-    fn home_is_card_zero_and_moves_stop_at_the_ends() {
++    fn home_is_row_zero_and_moves_stop_at_the_ends() {
+         let mut s = switcher(&["a", "b"]);
+         assert_eq!(s.selected(), 0);
+         assert!(s.selected_app().is_none());
+@@ -548,13 +482,20 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn the_strip_scrolls_once_the_cursor_passes_the_last_card_on_screen() {
+-        let mut s = switcher(&["a", "b", "c", "d"]);
+-        s.select(2);
++    fn the_list_scrolls_once_the_cursor_passes_the_last_row_on_screen() {
++        let mut s = switcher(&["a", "b", "c", "d", "e", "f", "g"]);
++        let per = s.geo.per;
++        assert!(per < s.count(), "more rows than fit");
++        s.select(per - 1);
+         assert_eq!(s.top, 0);
+         s.move_by(1, 0);
+-        assert_eq!((s.selected, s.top), (3, 1));
+-        assert!(matches!(s.anim.unwrap().motion, Motion::Scroll { .. }));
++        assert_eq!((s.selected, s.top), (per, 1));
++        // A row on screen is where a press lands.
++        let r = s.frame(per);
++        assert_eq!(s.card_at(r.x + 1, r.y + 1), Some(per));
++        assert!(s.scroll_to(0, -5));
++        assert_eq!(s.top, 0);
++        assert!(s.selected < per);
+     }
+ 
+     #[test]
+@@ -575,14 +516,15 @@ mod tests {
+         // A running app and the system wait for their CPU.
+         assert_eq!(s.stats_of("a"), "39 MB");
+         assert_eq!(s.stats_of("b"), "");
+-        let m = s.meters.as_ref().unwrap();
+-        assert_eq!((m.cpu.is_none(), m.ram.as_str()), (true, "200/352 MB"));
++        assert_eq!(s.meters.as_ref().unwrap().line(), "ram 200/352 MB");
+         let next = [("a", mem(40_000, Some(0.0))), ("b", mem(5_000, Some(12.4)))];
+         assert!(s.set_usage(&next, system(Some(6.6))));
+         assert_eq!(s.stats_of("a"), "39 MB");
+         assert_eq!(s.stats_of("b"), "4.9 MB  12%");
+-        let m = s.meters.as_ref().unwrap();
+-        assert_eq!(m.cpu.as_ref().unwrap().0, "7%");
++        assert_eq!(
++            s.meters.as_ref().unwrap().line(),
++            "cpu 7% \u{b7} ram 200/352 MB"
++        );
+         // Same text, no redraw. A gap with no CPU keeps the last lines.
+         assert!(!s.set_usage(&next, system(Some(6.7))));
+         assert!(!s.set_usage(&first, system(None)));
+-- 
+2.56.1
+

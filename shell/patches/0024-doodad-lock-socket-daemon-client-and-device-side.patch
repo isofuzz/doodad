@@ -1,0 +1,698 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:30:44 -0800
+Subject: [PATCH] doodad-lock: socket daemon, client and device side
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/doodad-lock/src/lib.rs     |   2 +
+ crates/doodad-lock/src/main.rs    | 229 +++++++++++++++++++++++++++++
+ crates/doodad-lock/src/proto.rs   | 152 +++++++++++++++++++
+ crates/doodad-lock/src/seal.rs    |   2 +-
+ crates/doodad-lock/src/sys.rs     | 233 ++++++++++++++++++++++++++++++
+ crates/gh0st-core/src/password.rs |   2 +-
+ 6 files changed, 618 insertions(+), 2 deletions(-)
+ create mode 100644 crates/doodad-lock/src/main.rs
+ create mode 100644 crates/doodad-lock/src/proto.rs
+ create mode 100644 crates/doodad-lock/src/sys.rs
+
+diff --git a/crates/doodad-lock/src/lib.rs b/crates/doodad-lock/src/lib.rs
+index 156ec6e..9bff336 100644
+--- a/crates/doodad-lock/src/lib.rs
++++ b/crates/doodad-lock/src/lib.rs
+@@ -5,5 +5,7 @@
+ 
+ #![cfg_attr(not(test), deny(clippy::unwrap_used))]
+ 
++pub mod proto;
+ pub mod seal;
+ pub mod state;
++pub mod sys;
+diff --git a/crates/doodad-lock/src/main.rs b/crates/doodad-lock/src/main.rs
+new file mode 100644
+index 0000000..8826a69
+--- /dev/null
++++ b/crates/doodad-lock/src/main.rs
+@@ -0,0 +1,229 @@
++//! `doodad-lock`: the daemon, and the small client the shell, PAM and
++//! Settings run.
++//!
++//! ```text
++//! doodad-lock daemon USER          the root service
++//! doodad-lock status               secret=pin unlocked=1 open=1 pin=set
++//! doodad-lock unlock  < secret     exit 0 passphrase, 10 PIN, 7 wrong,
++//!                                  11 PIN now off, 12 wait (seconds on
++//!                                  stdout), 2 broken
++//! doodad-lock lock
++//! doodad-lock sudo-check           PAM: exit 0 if sudo is free for the caller
++//! doodad-lock check-secret < s     PAM: exit 0 if the PIN or passphrase is right
++//! doodad-lock init < passphrase    root, once
++//! doodad-lock pin < "pass\npin\n"  an empty PIN turns it off
++//! doodad-lock passphrase < "cur\nnew\n"
++//! ```
++//!
++//! Secrets come on stdin, never in argv: a NUL or a newline ends each one.
++
++use std::io::{Read, Write};
++use std::os::unix::net::UnixStream;
++use std::time::Duration;
++
++use doodad_lock::proto::{MAX_REQUEST, SOCKET};
++use gh0st_core::password::PAM_AUTH_ERR;
++use zeroize::Zeroizing;
++
++const EXIT_BROKEN: i32 = 2;
++const EXIT_PIN: i32 = 10;
++const EXIT_PIN_OFF: i32 = 11;
++const EXIT_WAIT: i32 = 12;
++
++fn main() {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    let code = match args.first().map(String::as_str) {
++        Some("daemon") => daemon(args.get(1).map(String::as_str)),
++        Some("status") => match ask(&[b"status"]) {
++            Some(line) if line != "no" => {
++                println!("{line}");
++                0
++            }
++            _ => EXIT_BROKEN,
++        },
++        Some("unlock") => {
++            let s = stdin_fields(1);
++            unlock_exit(ask(&[b"unlock", &s[0]]).as_deref())
++        }
++        Some("lock") => (ask(&[b"lock"]).as_deref() == Some("ok")) as i32 ^ 1,
++        Some("sudo-check") => (ask(&[b"sudo"]).as_deref() == Some("yes")) as i32 ^ 1,
++        Some("check-secret") => {
++            let s = stdin_fields(1);
++            match ask(&[b"verify", &s[0]]).as_deref() {
++                Some("right" | "pin") => 0,
++                _ => 1,
++            }
++        }
++        Some(verb @ ("init" | "pin" | "passphrase")) => {
++            let n = if verb == "init" { 1 } else { 2 };
++            let s = stdin_fields(n);
++            let mut req: Vec<&[u8]> = vec![verb.as_bytes()];
++            req.extend(s.iter().map(|f| f.as_slice()));
++            match ask(&req) {
++                Some(line) if line == "ok" => 0,
++                Some(line) => {
++                    eprintln!("doodad-lock: {}", line.trim_start_matches("error "));
++                    1
++                }
++                None => {
++                    eprintln!("doodad-lock: the lock service isn't running");
++                    EXIT_BROKEN
++                }
++            }
++        }
++        _ => {
++            eprintln!(
++                "usage: doodad-lock daemon USER | status | unlock | lock | sudo-check | \
++                 check-secret | init | pin | passphrase"
++            );
++            EXIT_BROKEN
++        }
++    };
++    std::process::exit(code);
++}
++
++fn unlock_exit(answer: Option<&str>) -> i32 {
++    match answer {
++        Some("right") => 0,
++        Some("pin") => EXIT_PIN,
++        Some("wrong") => PAM_AUTH_ERR,
++        Some("off") => EXIT_PIN_OFF,
++        Some(w) if w.starts_with("wait ") => {
++            println!("{}", &w[5..]);
++            EXIT_WAIT
++        }
++        _ => EXIT_BROKEN,
++    }
++}
++
++/// `n` secrets from stdin, each ended by NUL or newline.
++fn stdin_fields(n: usize) -> Vec<Zeroizing<Vec<u8>>> {
++    let mut all = Zeroizing::new(Vec::with_capacity(MAX_REQUEST));
++    let _ = std::io::stdin()
++        .take(MAX_REQUEST as u64)
++        .read_to_end(&mut all);
++    let mut out: Vec<Zeroizing<Vec<u8>>> = all
++        .split(|&b| b == 0 || b == b'\n')
++        .take(n)
++        .map(|f| Zeroizing::new(f.strip_suffix(b"\r").unwrap_or(f).to_vec()))
++        .collect();
++    out.resize_with(n, || Zeroizing::new(Vec::new()));
++    out
++}
++
++/// One request to the daemon; None if it can't be reached.
++fn ask(fields: &[&[u8]]) -> Option<String> {
++    let path = std::env::var("DOODAD_LOCK_SOCKET").unwrap_or_else(|_| SOCKET.into());
++    let mut s = UnixStream::connect(path).ok()?;
++    // The passphrase's Argon2 takes about 1.5 s; another's may be queued.
++    s.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
++    let mut req = Zeroizing::new(fields.join(&0u8));
++    s.write_all(&req).ok()?;
++    req.iter_mut().for_each(|b| *b = 0);
++    s.shutdown(std::net::Shutdown::Write).ok()?;
++    let mut out = String::new();
++    s.take(4096).read_to_string(&mut out).ok()?;
++    Some(out.trim().to_string())
++}
++
++#[cfg(not(target_os = "linux"))]
++fn daemon(_: Option<&str>) -> i32 {
++    eprintln!("doodad-lock: the daemon runs on Linux only");
++    EXIT_BROKEN
++}
++
++#[cfg(target_os = "linux")]
++fn daemon(user: Option<&str>) -> i32 {
++    match server::run(user) {
++        Ok(()) => 0,
++        Err(e) => {
++            eprintln!("doodad-lock: {e}");
++            1
++        }
++    }
++}
++
++#[cfg(target_os = "linux")]
++mod server {
++    use std::io::{Read, Write};
++    use std::os::fd::AsRawFd;
++    use std::os::unix::fs::PermissionsExt;
++    use std::os::unix::net::{UnixListener, UnixStream};
++    use std::time::Duration;
++
++    use doodad_lock::proto::{self, MAX_REQUEST, Peer};
++    use doodad_lock::seal::Cost;
++    use doodad_lock::state::Lock;
++    use doodad_lock::sys::Device;
++    use zeroize::Zeroizing;
++
++    fn uid_of(name: &str) -> Option<u32> {
++        let c = std::ffi::CString::new(name).ok()?;
++        // SAFETY: getpwnam returns NULL or a pointer to static storage,
++        // read at once.
++        let pw = unsafe { libc::getpwnam(c.as_ptr()) };
++        (!pw.is_null()).then(|| unsafe { (*pw).pw_uid })
++    }
++
++    fn peer(s: &UnixStream) -> Option<Peer> {
++        let mut cred = libc::ucred {
++            pid: 0,
++            uid: 0,
++            gid: 0,
++        };
++        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
++        // SAFETY: SO_PEERCRED fills a ucred of `len` bytes.
++        let r = unsafe {
++            libc::getsockopt(
++                s.as_raw_fd(),
++                libc::SOL_SOCKET,
++                libc::SO_PEERCRED,
++                (&mut cred as *mut libc::ucred).cast(),
++                &mut len,
++            )
++        };
++        (r == 0).then_some(Peer {
++            pid: cred.pid,
++            uid: cred.uid,
++        })
++    }
++
++    pub fn run(user: Option<&str>) -> Result<(), String> {
++        gh0st_keyringd::secure::harden();
++        let name = user.ok_or("usage: doodad-lock daemon USER")?;
++        let uid = uid_of(name).ok_or_else(|| format!("no user {name}"))?;
++        let mut lock = Lock::new(Device::new(uid), Cost::MASTER, Cost::PIN);
++        // The key survives a daemon restart in the kernel: the folders are
++        // still open, only the PIN is forgotten.
++        if std::fs::read_to_string("/run/doodad/key-in").is_ok() {
++            lock.assume_open();
++        }
++        let _ = std::fs::remove_file(proto::SOCKET);
++        let l = UnixListener::bind(proto::SOCKET).map_err(|e| format!("bind: {e}"))?;
++        // Anyone may connect; the peer's uid decides what they may ask.
++        std::fs::set_permissions(proto::SOCKET, std::fs::Permissions::from_mode(0o666))
++            .map_err(|e| e.to_string())?;
++        for conn in l.incoming() {
++            let Ok(mut s) = conn else { continue };
++            let Some(p) = peer(&s) else { continue };
++            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
++            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
++            let mut req = Zeroizing::new(Vec::with_capacity(MAX_REQUEST));
++            if (&mut s)
++                .take(MAX_REQUEST as u64)
++                .read_to_end(&mut req)
++                .is_err()
++            {
++                continue;
++            }
++            let was_open = lock.status().open;
++            let out = proto::handle(&mut lock, p, uid, &mut req);
++            if !was_open && lock.status().open {
++                let _ = std::fs::write("/run/doodad/key-in", b"");
++            }
++            let _ = s.write_all(out.as_bytes());
++            let _ = s.write_all(b"\n");
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/doodad-lock/src/proto.rs b/crates/doodad-lock/src/proto.rs
+new file mode 100644
+index 0000000..08d625d
+--- /dev/null
++++ b/crates/doodad-lock/src/proto.rs
+@@ -0,0 +1,152 @@
++//! The socket's words. A request is fields split by NUL, the verb first,
++//! ended by the client shutting its side; the answer is one line.
++//!
++//! | verb | fields | who | answer |
++//! |---|---|---|---|
++//! | `status` | | user, root | `secret=pin unlocked=1 open=1 pin=set` |
++//! | `unlock` | secret | user, root | `right` `pin` `wrong` `off` `wait N` `broken WHY` |
++//! | `verify` | secret | user, root | as `unlock`; the device stays locked |
++//! | `lock` | | user, root | `ok` |
++//! | `sudo` | | root | `yes` `no`, for the asking process's line |
++//! | `init` | passphrase | root | `ok` `error WHY` |
++//! | `pin` | passphrase, pin (empty: none) | user, root | `ok` `error WHY` |
++//! | `passphrase` | current, new | user, root | `ok` `error WHY` |
++
++use zeroize::Zeroize;
++
++use crate::state::{Answer, Lock, Sys, Why};
++
++pub const SOCKET: &str = "/run/doodad/lock.sock";
++/// The longest request: three fields of the longest password the shell
++/// sends, and the verb.
++pub const MAX_REQUEST: usize = 2048;
++
++/// Who asked, as the kernel says.
++#[derive(Clone, Copy, Debug)]
++pub struct Peer {
++    pub pid: i32,
++    pub uid: u32,
++}
++
++pub fn answer_word(a: &Answer) -> String {
++    match a {
++        Answer::Right => "right".into(),
++        Answer::RightPin => "pin".into(),
++        Answer::Wrong => "wrong".into(),
++        Answer::PinOff => "off".into(),
++        Answer::Wait(s) => format!("wait {s}"),
++        Answer::Broken(why) => format!("broken {why}"),
++    }
++}
++
++fn why_word(w: &Why) -> String {
++    match w {
++        Why::WrongPassphrase => "error wrong passphrase".into(),
++        Why::BadPin => "error pin must be 4 to 10 characters".into(),
++        Why::BadPassphrase => "error passphrase must be 12 characters or more".into(),
++        Why::NotSetUp => "error not set up".into(),
++        Why::AlreadySetUp => "error already set up".into(),
++        Why::Io(e) => format!("error {e}"),
++    }
++}
++
++fn done(r: Result<(), Why>) -> String {
++    match r {
++        Ok(()) => "ok".into(),
++        Err(w) => why_word(&w),
++    }
++}
++
++/// One request, answered. `user` is the device user's uid. Secrets in
++/// `req` are wiped before it returns.
++pub fn handle<S: Sys>(lock: &mut Lock<S>, peer: Peer, user: u32, req: &mut [u8]) -> String {
++    let root = peer.uid == 0;
++    let allowed = root || peer.uid == user;
++    let out = {
++        let mut f = req.split(|&b| b == 0);
++        let verb = f.next().unwrap_or_default();
++        let a = f.next().unwrap_or_default();
++        let b = f.next().unwrap_or_default();
++        match verb {
++            _ if !allowed => "no".into(),
++            b"status" => lock.status().line().trim_end().to_string(),
++            b"unlock" => answer_word(&lock.unlock(a)),
++            b"verify" => answer_word(&lock.verify(a)),
++            b"lock" => {
++                lock.lock();
++                "ok".into()
++            }
++            b"sudo" if root => {
++                if lock.sudo_ok(peer.pid) {
++                    "yes".into()
++                } else {
++                    "no".into()
++                }
++            }
++            b"init" if root => done(lock.init(a)),
++            b"pin" if b.is_empty() => done(lock.clear_pin(a)),
++            b"pin" => done(lock.set_pin(a, b)),
++            b"passphrase" => done(lock.change_passphrase(a, b)),
++            _ => "no".into(),
++        }
++    };
++    req.zeroize();
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::seal::Cost;
++    use crate::state::tests::Fake;
++
++    fn req(fields: &[&str]) -> Vec<u8> {
++        fields.join("\0").into_bytes()
++    }
++
++    #[test]
++    fn strangers_get_nothing_and_only_root_asks_for_sudo() {
++        let mut l = Lock::new(Fake::default(), Cost::TEST, Cost::TEST);
++        let user = Peer { pid: 5, uid: 1000 };
++        let root = Peer { pid: 6, uid: 0 };
++        let other = Peer { pid: 7, uid: 1001 };
++        assert_eq!(handle(&mut l, other, 1000, &mut req(&["status"])), "no");
++        assert_eq!(
++            handle(&mut l, user, 1000, &mut req(&["init", "tide lamp orbit"])),
++            "no",
++            "only the installer sets it up"
++        );
++        assert_eq!(
++            handle(&mut l, root, 1000, &mut req(&["init", "tide lamp orbit"])),
++            "ok"
++        );
++        assert_eq!(handle(&mut l, user, 1000, &mut req(&["sudo"])), "no");
++        assert_eq!(
++            handle(&mut l, user, 1000, &mut req(&["status"])),
++            "secret=passphrase unlocked=0 open=1 pin=none"
++        );
++        assert_eq!(
++            handle(&mut l, user, 1000, &mut req(&["unlock", "tide lamp orbit"])),
++            "right"
++        );
++        assert_eq!(handle(&mut l, root, 1000, &mut req(&["sudo"])), "yes");
++        assert_eq!(
++            handle(&mut l, user, 1000, &mut req(&["pin", "tide lamp orbit", "12"])),
++            "error pin must be 4 to 10 characters"
++        );
++        assert_eq!(
++            handle(&mut l, user, 1000, &mut req(&["pin", "tide lamp orbit", "1234"])),
++            "ok"
++        );
++        assert_eq!(handle(&mut l, user, 1000, &mut req(&["lock"])), "ok");
++        assert_eq!(handle(&mut l, user, 1000, &mut req(&["unlock", "1234"])), "pin");
++    }
++
++    #[test]
++    fn the_request_is_wiped() {
++        let mut l = Lock::new(Fake::default(), Cost::TEST, Cost::TEST);
++        let mut r = req(&["unlock", "secret words here"]);
++        handle(&mut l, Peer { pid: 1, uid: 1000 }, 1000, &mut r);
++        assert!(r.iter().all(|&b| b == 0));
++    }
++}
+diff --git a/crates/doodad-lock/src/seal.rs b/crates/doodad-lock/src/seal.rs
+index ea7eb0e..26bb89a 100644
+--- a/crates/doodad-lock/src/seal.rs
++++ b/crates/doodad-lock/src/seal.rs
+@@ -38,6 +38,7 @@ const PIN_LEN: usize = 8 + 24 + PIN_BODY + 16;
+ pub const PASSPHRASE_MIN: usize = 12;
+ pub const PIN_MIN: usize = 4;
+ pub const PIN_MAX: usize = 10;
++const _: () = assert!(PIN_MAX < PASSPHRASE_MIN);
+ 
+ /// Argon2id costs. Memory in KiB.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -357,7 +358,6 @@ mod tests {
+         assert!(!pin_ok(b"01234567890"));
+         assert!(!passphrase_ok(b"0123456789"));
+         assert!(passphrase_ok(b"tide lamp ok"));
+-        assert!(PIN_MAX < PASSPHRASE_MIN);
+         assert_eq!(chars("éééé".as_bytes()), 4);
+     }
+ }
+diff --git a/crates/doodad-lock/src/sys.rs b/crates/doodad-lock/src/sys.rs
+new file mode 100644
+index 0000000..664f2e6
+--- /dev/null
++++ b/crates/doodad-lock/src/sys.rs
+@@ -0,0 +1,233 @@
++//! [`Sys`] on the device: files under `/var/lib/doodad/lock`, flags under
++//! `/run/doodad`, the fscrypt key through `fscryptctl`, processes from
++//! `/proc` and the shell's cgroups.
++
++use std::io::Write;
++use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
++use std::path::{Path, PathBuf};
++use std::process::{Command, Stdio};
++
++use crate::state::{File, Proc, Sys};
++
++pub const STATE_DIR: &str = "/var/lib/doodad/lock";
++pub const RUN_DIR: &str = "/run/doodad";
++pub const FSCRYPTCTL: &str = "/usr/bin/fscryptctl";
++
++pub struct Device {
++    pub state: PathBuf,
++    pub run: PathBuf,
++    /// The device user's uid: their shell's apps are what a lock grants.
++    pub uid: u32,
++    /// Where the encrypted folders live.
++    pub mount: PathBuf,
++}
++
++impl Device {
++    pub fn new(uid: u32) -> Device {
++        Device {
++            state: STATE_DIR.into(),
++            run: RUN_DIR.into(),
++            uid,
++            mount: "/".into(),
++        }
++    }
++
++    fn path(&self, f: File) -> PathBuf {
++        self.state.join(match f {
++            File::Master => "master",
++            File::Pin => "pin",
++        })
++    }
++
++    fn flag(&self, name: &str, on: bool) {
++        let p = self.run.join(name);
++        if on {
++            let _ = std::fs::write(p, b"");
++        } else {
++            let _ = std::fs::remove_file(p);
++        }
++    }
++}
++
++/// Written whole or not at all: a temp file, synced, renamed over.
++pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
++    let dir = path.parent().unwrap_or(Path::new("/"));
++    std::fs::DirBuilder::new()
++        .recursive(true)
++        .mode(0o700)
++        .create(dir)?;
++    let tmp = dir.join(format!(
++        ".{}.new",
++        path.file_name().and_then(|n| n.to_str()).unwrap_or("f")
++    ));
++    {
++        let mut f = std::fs::OpenOptions::new()
++            .write(true)
++            .create(true)
++            .truncate(true)
++            .mode(0o600)
++            .open(&tmp)?;
++        f.write_all(data)?;
++        f.sync_all()?;
++    }
++    std::fs::rename(&tmp, path)?;
++    std::fs::File::open(dir)?.sync_all()
++}
++
++/// Field 4 (the parent) and 22 (the start time) of `/proc/PID/stat`,
++/// counted after the name, which may hold spaces and brackets.
++pub fn parse_stat(stat: &str) -> Option<(i32, u64)> {
++    let rest = &stat[stat.rfind(')')? + 1..];
++    let f: Vec<&str> = rest.split_whitespace().collect();
++    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
++}
++
++fn procs_under(dir: &Path, depth: u32, out: &mut Vec<i32>) {
++    if let Ok(s) = std::fs::read_to_string(dir.join("cgroup.procs")) {
++        out.extend(s.lines().filter_map(|l| l.trim().parse::<i32>().ok()));
++    }
++    if depth == 0 {
++        return;
++    }
++    let Ok(rd) = std::fs::read_dir(dir) else {
++        return;
++    };
++    for e in rd.flatten() {
++        if e.file_type().is_ok_and(|t| t.is_dir()) {
++            procs_under(&e.path(), depth - 1, out);
++        }
++    }
++}
++
++/// The shell's unit, wherever systemd put it under the user's manager.
++fn shell_cgroups(uid: u32) -> Vec<PathBuf> {
++    let base = PathBuf::from(format!(
++        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
++    ));
++    let mut found = Vec::new();
++    let mut stack = vec![(base, 0)];
++    while let Some((d, depth)) = stack.pop() {
++        let Ok(rd) = std::fs::read_dir(&d) else {
++            continue;
++        };
++        for e in rd.flatten() {
++            if !e.file_type().is_ok_and(|t| t.is_dir()) {
++                continue;
++            }
++            let name = e.file_name();
++            if name == "gh0st.service" {
++                found.push(e.path());
++            } else if depth < 3 {
++                stack.push((e.path(), depth + 1));
++            }
++        }
++    }
++    found
++}
++
++impl Sys for Device {
++    fn read(&self, f: File) -> Option<Vec<u8>> {
++        std::fs::read(self.path(f)).ok()
++    }
++
++    fn write(&mut self, f: File, data: &[u8]) -> std::io::Result<()> {
++        write_atomic(&self.path(f), data)
++    }
++
++    fn remove(&mut self, f: File) -> std::io::Result<()> {
++        std::fs::remove_file(self.path(f))
++    }
++
++    fn add_fs_key(&mut self, key: &[u8]) -> Result<(), String> {
++        let mut child = Command::new(FSCRYPTCTL)
++            .arg("add_key")
++            .arg(&self.mount)
++            .env_clear()
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .spawn()
++            .map_err(|e| format!("fscryptctl: {e}"))?;
++        if let Some(mut stdin) = child.stdin.take() {
++            stdin
++                .write_all(key)
++                .map_err(|e| format!("fscryptctl: {e}"))?;
++        }
++        let out = child
++            .wait_with_output()
++            .map_err(|e| format!("fscryptctl: {e}"))?;
++        if !out.status.success() {
++            return Err(format!(
++                "fscryptctl: {}",
++                String::from_utf8_lossy(&out.stderr).trim()
++            ));
++        }
++        // The identifier is derived from the key: kept so the folders and
++        // `status` can be checked against it.
++        let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
++        let _ = write_atomic(&self.state.join("key-id"), id.as_bytes());
++        Ok(())
++    }
++
++    fn app_procs(&self) -> Vec<Proc> {
++        let mut pids = Vec::new();
++        for shell in shell_cgroups(self.uid) {
++            let Ok(rd) = std::fs::read_dir(&shell) else {
++                continue;
++            };
++            for e in rd.flatten() {
++                let app = e.file_name().to_string_lossy().starts_with("app-");
++                if app && e.file_type().is_ok_and(|t| t.is_dir()) {
++                    procs_under(&e.path(), 4, &mut pids);
++                }
++            }
++        }
++        pids.into_iter()
++            .filter_map(|pid| self.proc(pid).map(|(p, _)| p))
++            .collect()
++    }
++
++    fn proc(&self, pid: i32) -> Option<(Proc, i32)> {
++        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
++        let (parent, start) = parse_stat(&stat)?;
++        Some((Proc { pid, start }, parent))
++    }
++
++    fn now(&self) -> u64 {
++        gh0st_core::password::boottime()
++    }
++
++    fn mark(&mut self, open: bool, unlocked: bool) {
++        let _ = std::fs::DirBuilder::new()
++            .recursive(true)
++            .mode(0o755)
++            .create(&self.run);
++        self.flag("open", open);
++        self.flag("unlocked", unlocked);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn stat_reads_past_a_name_with_spaces_and_brackets() {
++        let s = "123 (we ird) x) S 45 123 123 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0";
++        assert_eq!(parse_stat(s), Some((45, 98765)));
++        assert_eq!(parse_stat("garbage"), None);
++    }
++
++    #[test]
++    fn a_write_lands_whole_and_private() {
++        let dir = std::env::temp_dir().join(format!("doodad-lock-{}", std::process::id()));
++        let p = dir.join("sub/master");
++        write_atomic(&p, b"one").unwrap();
++        write_atomic(&p, b"two").unwrap();
++        assert_eq!(std::fs::read(&p).unwrap(), b"two");
++        use std::os::unix::fs::PermissionsExt;
++        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
++        assert_eq!(mode, 0o600);
++        std::fs::remove_dir_all(dir).unwrap();
++    }
++}
+diff --git a/crates/gh0st-core/src/password.rs b/crates/gh0st-core/src/password.rs
+index 15adb4b..7ee68c7 100644
+--- a/crates/gh0st-core/src/password.rs
++++ b/crates/gh0st-core/src/password.rs
+@@ -122,7 +122,7 @@ pub enum Check {
+ }
+ 
+ /// `PAM_AUTH_ERR`, the one exit that means a wrong password.
+-const PAM_AUTH_ERR: i32 = 7;
++pub const PAM_AUTH_ERR: i32 = 7;
+ 
+ pub fn chkpwd_result(code: Option<i32>) -> Check {
+     match code {
+-- 
+2.56.1
+

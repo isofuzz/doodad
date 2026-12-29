@@ -1,0 +1,17 @@
+[Unit]
+Description=CardputerZero GPS power (switchable 5V rails for the Cap LoRa-1262 GPS)
+# Docs: the doodad repo, system/peripherals/gps/README.md
+# Power the rails before gpsd opens the port, so a fix is available without
+# having to launch the cap's GUI app first.
+# Not Before=gpsd.socket: with default dependencies that loops through
+# sockets.target and systemd drops the socket at boot.
+Before=gpsd.service
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cp0-gps-power.sh
+
+[Install]
+WantedBy=multi-user.target

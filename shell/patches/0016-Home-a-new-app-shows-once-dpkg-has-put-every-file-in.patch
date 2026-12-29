@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 22:43:47 +0000
+Subject: [PATCH] Home: a new app shows once dpkg has put every file in place
+
+dpkg renames a package's files in archive order, so a desktop file can
+land before its Exec. RaspyJack's came 388 ms early: the rescan 300 ms
+after it dropped the entry, and nothing woke another, so the app stayed
+off home until the shell restarted.
+
+The app watch also covers /var/lib/dpkg. dpkg rewrites its status there
+last, once every file is in place, so a rescan follows each run, from
+the Store or a terminal.
+
+(cherry picked from upstream therezor/CardPuterZeroOS commit fd8dc144dae9f649b03e707167e9185d0176f6ec)
+---
+ crates/gh0st-shell/src/run.rs | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index 2951213..b322b21 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -78,6 +78,9 @@ const TOAST_MS: u64 = 1500;
+ /// A notice stays a little longer: it has two parts to read.
+ const NOTICE_TOAST_MS: u64 = 3000;
+ const RESCAN_DEBOUNCE_MS: u64 = 300;
++/// dpkg's database: its status file is rewritten at the end of every run.
++#[cfg(target_os = "linux")]
++const DPKG_DIR: &str = "/var/lib/dpkg";
+ /// The switcher's figures: the first CPU reading after this, then one every
+ /// `STATS_MS`. Read only while the switcher shows. 250 ms is 100 ticks over
+ /// four cores at `CLK_TCK` 100: whole percents, as shown.
+@@ -7208,7 +7211,11 @@ fn stale_ask(retry: bool) -> Ask {
+ 
+ #[cfg(target_os = "linux")]
+ fn watches(d: &Dirs) -> Vec<(Wake, Watch)> {
+-    let apps = Watch::dirs(&[d.ours.as_path(), d.stock.as_path()]).map(|w| (Wake::Apps, w));
++    // dpkg renames a package's files in archive order, so its desktop file
++    // can land before its Exec or icon. dpkg rewrites its status last, once
++    // every file is in place: that wakes a rescan which finds the app whole.
++    let apps = Watch::dirs(&[d.ours.as_path(), d.stock.as_path(), Path::new(DPKG_DIR)])
++        .map(|w| (Wake::Apps, w));
+     let power = Watch::uevents().map(|w| (Wake::Status, w));
+     let links = Watch::links().map(|w| (Wake::Status, w));
+     // The apps' folder is made here, so it is there to watch.
+-- 
+2.56.1
+

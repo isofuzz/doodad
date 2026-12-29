@@ -1,0 +1,12 @@
+# cp0 (doodad system/bluetooth): route the on-board chip's SCO audio over HCI,
+# so a headset's mic reaches PipeWire. Started by 90-cp0-bt-sco.rules when the
+# adapter appears. Undo: system/bluetooth/install.sh --revert
+[Unit]
+Description=cp0: Bluetooth headset audio (SCO) over HCI for %I
+After=bluetooth.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=CP0_BT_DEV=%I
+ExecStart=/usr/local/sbin/cp0-bt-sco boot

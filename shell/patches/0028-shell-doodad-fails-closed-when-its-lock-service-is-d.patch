@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:44:26 -0800
+Subject: [PATCH] shell: doodad fails closed when its lock service is down
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-shell/src/run.rs         |  9 ++++++++-
+ crates/gh0st/tests/doodad_lock_sim.rs | 16 +++++++++++++++-
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index c46f552..cd3c46f 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -912,6 +912,12 @@ impl Shell {
+         if on_device && sounds::first_since_boot() {
+             s.sound(Sound::Boot);
+         }
++        // doodad fails closed: with its service installed the field asks the
++        // passphrase until the service says otherwise, so a dead daemon and
++        // the account's locked password never read as "no password".
++        if s.doodad_prog().is_some() {
++            s.secret = lock::Secret::Passphrase;
++        }
+         // A restart or a power cycle must not skip the lock.
+         if s.lock_password {
+             s.lock_secure = true;
+@@ -1094,9 +1100,10 @@ impl Shell {
+                 self.scan_drives();
+             }
+             JobKind::LockStatus => {
++                // No answer: the service is down. Closed, not open.
+                 let (secret, pin_off) = match j.ok() {
+                     true => parse_lock_status(&j.output()),
+-                    false => (lock::Secret::Password, false),
++                    false => (lock::Secret::Passphrase, false),
+                 };
+                 if self.debug {
+                     eprintln!("gh0st shell: doodad-lock {secret:?} pin_off={pin_off}");
+diff --git a/crates/gh0st/tests/doodad_lock_sim.rs b/crates/gh0st/tests/doodad_lock_sim.rs
+index 3289043..99282a7 100644
+--- a/crates/gh0st/tests/doodad_lock_sim.rs
++++ b/crates/gh0st/tests/doodad_lock_sim.rs
+@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
+ const DOODAD: &str = r#"#!/bin/sh
+ echo "doodad $1" >> "$SIM_DIR/log"
+ case "$1" in
+-status) echo "$STATUS" ;;
++status) [ -n "$STATUS_FAILS" ] && exit 2; echo "$STATUS" ;;
+ unlock)
+     /bin/cat >/dev/null
+     n=$(/bin/cat "$SIM_DIR/n" 2>/dev/null || echo 0)
+@@ -64,6 +64,9 @@ fn run(name: &str, keys: &str, status: &str, codes: &str) -> Run {
+     run_as(name, keys, status, codes, "L")
+ }
+ 
++/// Tab then Enter alone: what a pocket, or someone without the PIN, does.
++const TAB_ENTER: &str = "wait 600\ntab\nenter\nwait 600\n";
++
+ /// As `run`, with `passwd -S` naming `account`'s state.
+ fn run_as(name: &str, keys: &str, status: &str, codes: &str, account: &str) -> Run {
+     let dir = std::env::temp_dir().join(format!("gh0st-doodad-{name}-{}", std::process::id()));
+@@ -97,6 +100,7 @@ fn run_as(name: &str, keys: &str, status: &str, codes: &str, account: &str) -> R
+         .env("STATUS", status)
+         .env("CODES", codes)
+         .env("ACCOUNT", account)
++        .env("STATUS_FAILS", if status == "FAIL" { "1" } else { "" })
+         .stdin(Stdio::piped())
+         .stdout(Stdio::null())
+         .stderr(Stdio::piped())
+@@ -164,3 +168,13 @@ fn a_status_naming_no_secret_falls_back_to_the_account_password() {
+     assert_eq!(r.count("chkpwd"), 1, "{}", r.log);
+     assert_eq!(r.count("doodad unlock"), 0, "{}", r.log);
+ }
++
++#[test]
++fn a_dead_daemon_with_a_locked_account_password_stays_locked() {
++    // passwd -S says L ("no password") and the service can't be asked: the
++    // field must still ask, and nothing it can check lets anyone in.
++    let r = run("dead", TAB_ENTER, "FAIL", "2");
++    assert_eq!(r.unlocks(), 0, "{}", r.stderr);
++    let r = run("dead-typed", UNLOCK, "FAIL", "2 2");
++    assert_eq!(r.unlocks(), 0, "{}", r.stderr);
++}
+-- 
+2.56.1
+

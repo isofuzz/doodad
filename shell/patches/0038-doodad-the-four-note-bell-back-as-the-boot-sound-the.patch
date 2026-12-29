@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:41:18 -0800
+Subject: [PATCH] doodad: the four-note bell back as the boot sound; the mark
+ lights on its top note
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-core/src/sound.rs   | 156 ++++---------------------------
+ crates/gh0st-shell/src/splash.rs |   2 +-
+ 2 files changed, 17 insertions(+), 141 deletions(-)
+
+diff --git a/crates/gh0st-core/src/sound.rs b/crates/gh0st-core/src/sound.rs
+index 633eafa..98a64e2 100644
+--- a/crates/gh0st-core/src/sound.rs
++++ b/crates/gh0st-core/src/sound.rs
+@@ -9,8 +9,9 @@ pub const RATE: u32 = 48_000;
+ /// Made by the boot splash once it played the chime, so the shell's first
+ /// lock doesn't play it again.
+ pub const CHIMED: &str = "/run/gh0st-chimed";
+-/// The chime's accent, the second note, this far in.
+-pub const BOOT_ACCENT_MS: u32 = chime::ACCENT_MS;
++/// The boot sound's last and highest note, this far in: the mark's screen
++/// lights on it.
++pub const BOOT_ACCENT_MS: u32 = 270;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ #[non_exhaustive]
+@@ -33,7 +34,8 @@ pub enum Sound {
+     Notice,
+     /// The battery is low.
+     Warn,
+-    /// doodad starting: two notes that almost say its name (`chime`).
++    /// doodad starting: four bell notes up the A major chord (the user
++    /// liked these over the Dec 24 "doo-dad" chime).
+     Boot,
+     /// A photo taken: two clicks, as a shutter's blades.
+     Shutter,
+@@ -92,6 +94,8 @@ impl Sound {
+     /// The sound as signed 16-bit mono samples at [`RATE`].
+     pub fn render(self) -> Vec<i16> {
+         // Notes of A major, so any two sounds that overlap agree.
++        const A4: f32 = 440.0;
++        const E5: f32 = 659.3;
+         const A5: f32 = 880.0;
+         const CS6: f32 = 1108.7;
+         const E6: f32 = 1318.5;
+@@ -157,7 +161,15 @@ impl Sound {
+                 ],
+                 0.26,
+             ),
+-            Sound::Boot => return chime::render(),
++            Sound::Boot => (
++                &[
++                    Note::new(0, A4, 500, 160.0, Voice::Bell),
++                    Note::new(90, E5, 500, 160.0, Voice::Bell),
++                    Note::new(180, A5, 500, 160.0, Voice::Bell),
++                    Note::new(270, CS6, 700, 240.0, Voice::Bell),
++                ],
++                0.24,
++            ),
+             Sound::Shutter => (
+                 &[
+                     Note::new(0, 3000.0, 20, 4.0, Voice::Noise),
+@@ -179,142 +191,6 @@ impl Sound {
+     }
+ }
+ 
+-/// doodad's boot chime: "doo-dad", almost. Two notes a fourth apart, E5
+-/// then A5 (the A major every other sound is in). Each is a soft pulse wave
+-/// whose harmonics a vowel's formants shape, "oo" then "a", so it reads as
+-/// a voice without being one; each opens with a flick of pitch and a
+-/// formant glide from where a "d" starts. A small chip bell rings over the
+-/// second. Every number that shapes it is here.
+-mod chime {
+-    use super::{RATE, ms};
+-    use std::f32::consts::{PI, TAU};
+-
+-    /// The loudest sample, of full scale: as loud as the other chimes.
+-    const PEAK: f32 = 0.22;
+-    /// The pulse's duty: 0.5 is hollow and square, lower is brighter and
+-    /// more like an old computer. Mixed with a sine so it stays warm.
+-    const DUTY: f32 = 0.3;
+-    const SINE: f32 = 0.5;
+-    /// No harmonic above this: past it a small speaker only hisses.
+-    const TOP_HZ: f32 = 5000.0;
+-    /// The "d": pitch starts this much sharp and falls back in `FLICK_MS`.
+-    const FLICK: f32 = 0.06;
+-    const FLICK_MS: f32 = 12.0;
+-    /// The formants glide from the "d" to the vowel in about this long.
+-    const GLIDE_MS: f32 = 35.0;
+-    /// A little life on the long note, after it settles.
+-    const VIBRATO_HZ: f32 = 5.5;
+-    const VIBRATO: f32 = 0.004;
+-    const VIBRATO_FROM_MS: f32 = 150.0;
+-
+-    /// Formant centres, widths (Hz) and levels: where a "d" starts, and the
+-    /// two vowels.
+-    const D: [f32; 3] = [260.0, 1750.0, 2650.0];
+-    const OO: [f32; 3] = [330.0, 900.0, 2300.0];
+-    const A: [f32; 3] = [760.0, 1700.0, 2500.0];
+-    const WIDTH: [f32; 3] = [90.0, 130.0, 200.0];
+-    const LEVEL: [f32; 3] = [1.0, 0.55, 0.18];
+-
+-    struct Syllable {
+-        at_ms: u32,
+-        len_ms: u32,
+-        hz: f32,
+-        vowel: [f32; 3],
+-        /// Milliseconds for the level to fall to 1/e.
+-        decay_ms: f32,
+-        level: f32,
+-    }
+-
+-    const SYLLABLES: [Syllable; 2] = [
+-        Syllable {
+-            at_ms: 0,
+-            len_ms: 150,
+-            hz: 659.3,
+-            vowel: OO,
+-            decay_ms: 110.0,
+-            level: 0.8,
+-        },
+-        Syllable {
+-            at_ms: ACCENT_MS,
+-            len_ms: 650,
+-            hz: 880.0,
+-            vowel: A,
+-            decay_ms: 230.0,
+-            level: 1.0,
+-        },
+-    ];
+-    /// The second note's start: the splash lights the mark's screen on it.
+-    pub const ACCENT_MS: u32 = 165;
+-
+-    /// The bell over the second note: its pitch, when, how loud and long.
+-    const BELL: [(f32, u32, f32, f32); 2] =
+-        [(1760.0, 205, 0.16, 260.0), (2637.0, 235, 0.08, 200.0)];
+-
+-    /// How much a harmonic at `hz` passes the formants `f`.
+-    fn shape(hz: f32, f: [f32; 3]) -> f32 {
+-        (0..3)
+-            .map(|i| LEVEL[i] / (1.0 + ((hz - f[i]) / WIDTH[i]).powi(2)))
+-            .sum()
+-    }
+-
+-    /// Level over a note: a 4 ms rise, an exponential fall, and the last
+-    /// 25 ms faded so it ends at rest.
+-    fn envelope(i: usize, count: usize, decay_ms: f32) -> f32 {
+-        let rise = (i as f32 / ms(4) as f32).min(1.0);
+-        let fall = ((count - i) as f32 / ms(25) as f32).min(1.0);
+-        let t = i as f32 * 1000.0 / RATE as f32;
+-        rise * fall * (-t / decay_ms).exp()
+-    }
+-
+-    pub fn render() -> Vec<i16> {
+-        let len = SYLLABLES
+-            .iter()
+-            .map(|s| ms(s.at_ms) + ms(s.len_ms))
+-            .max()
+-            .unwrap_or(0);
+-        let mut out = vec![0f32; len];
+-        for s in &SYLLABLES {
+-            let start = ms(s.at_ms);
+-            let count = ms(s.len_ms);
+-            let harmonics = (TOP_HZ / s.hz) as usize;
+-            let mut phase = 0f32;
+-            for i in 0..count {
+-                let t = i as f32 * 1000.0 / RATE as f32;
+-                let wobble = if t > VIBRATO_FROM_MS {
+-                    VIBRATO * (TAU * VIBRATO_HZ * t / 1000.0).sin()
+-                } else {
+-                    0.0
+-                };
+-                let hz = s.hz * (1.0 + FLICK * (-t / FLICK_MS).exp() + wobble);
+-                phase = (phase + TAU * hz / RATE as f32) % TAU;
+-                let k = (-t / GLIDE_MS).exp();
+-                let f = [0, 1, 2].map(|j| s.vowel[j] + (D[j] - s.vowel[j]) * k);
+-                let mut v = SINE * phase.sin() * shape(hz, f);
+-                for h in 1..=harmonics {
+-                    let pulse = (PI * h as f32 * DUTY).sin().abs() / h as f32;
+-                    v += pulse * shape(hz * h as f32, f) * (h as f32 * phase).sin();
+-                }
+-                out[start + i] += s.level * v * envelope(i, count, s.decay_ms);
+-            }
+-        }
+-        for (hz, at, level, decay) in BELL {
+-            let start = ms(at);
+-            let count = len.saturating_sub(start);
+-            for i in 0..count {
+-                let t = i as f32 / RATE as f32;
+-                let w = TAU * hz * t;
+-                let v = w.sin() + 0.3 * (2.76 * w).sin() * (-t * 40.0).exp();
+-                out[start + i] += level * v * envelope(i, count, decay);
+-            }
+-        }
+-        let loudest = out.iter().fold(0f32, |m, v| m.max(v.abs()));
+-        let gain = if loudest > 0.0 { PEAK / loudest } else { 0.0 };
+-        out.iter()
+-            .map(|v| (v * gain * i16::MAX as f32) as i16)
+-            .collect()
+-    }
+-}
+-
+ #[derive(Clone, Copy)]
+ enum Voice {
+     /// A sine with a touch of its octave: a soft tick or blip.
+diff --git a/crates/gh0st-shell/src/splash.rs b/crates/gh0st-shell/src/splash.rs
+index 83fd065..f9972aa 100644
+--- a/crates/gh0st-shell/src/splash.rs
++++ b/crates/gh0st-shell/src/splash.rs
+@@ -4,7 +4,7 @@
+ //!
+ //! On boot the mark's own little screen wakes: dark at first, it lights up
+ //! with the chime and fades into a blinking cursor ([`light`]), and the mark
+-//! gives a small squash-and-stretch bounce on each of the chime's notes
++//! gives a small squash-and-stretch bounce on the first and the last note
+ //! ([`wake`]).
+ 
+ use gh0st_ui::Canvas;
+-- 
+2.56.1
+

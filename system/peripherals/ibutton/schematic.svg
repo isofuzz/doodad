@@ -1,0 +1,139 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="620" viewBox="0 0 960 620" font-family="Helvetica, Arial, sans-serif">
+  <style>
+    .wire   { stroke:#222; stroke-width:2.4; fill:none; }
+    .vcc    { stroke:#c0392b; stroke-width:2.4; fill:none; }
+    .gnd    { stroke:#2c3e50; stroke-width:2.4; fill:none; }
+    .data   { stroke:#2471a3; stroke-width:2.8; fill:none; }
+    .led    { stroke:#1e8449; stroke-width:2.4; fill:none; }
+    .box    { fill:#fff; stroke:#222; stroke-width:2; }
+    .chip   { fill:#eef3f7; stroke:#1b4f72; stroke-width:2; }
+    .probe  { fill:#f7f2ee; stroke:#784212; stroke-width:2; }
+    .lbl    { font-size:14px; fill:#222; }
+    .lblb   { font-size:14px; fill:#222; font-weight:bold; }
+    .pin    { font-size:13px; fill:#1b4f72; font-weight:bold; }
+    .net    { font-size:12px; fill:#555; }
+    .title  { font-size:20px; fill:#111; font-weight:bold; }
+    .sub    { font-size:13px; fill:#555; }
+    .node   { fill:#222; }
+  </style>
+
+  <!-- ===== frame + title block ===== -->
+  <rect x="6" y="6" width="948" height="608" fill="#ffffff" stroke="#999" stroke-width="1.5"/>
+  <rect x="6" y="6" width="948" height="54" fill="#f4f6f8" stroke="#999" stroke-width="1.5"/>
+  <text x="24" y="38" class="title">iButton cloner — CardputerZero</text>
+  <text x="640" y="30" class="sub">DS1990A read + RW1990 write</text>
+  <text x="640" y="50" class="sub">MCU: Pro Micro (ATmega32U4) · status:</text>
+  <rect x="872" y="37" width="72" height="18" rx="3" fill="#fdebd0" stroke="#b9770e"/>
+  <text x="878" y="50" class="lblb" fill="#9c640c">SCAFFOLD</text>
+
+  <!-- ===== Cardputer (host) ===== -->
+  <rect x="40" y="250" width="120" height="130" rx="8" class="box"/>
+  <text x="100" y="243" text-anchor="middle" class="lblb">CardputerZero</text>
+  <text x="100" y="300" text-anchor="middle" class="sub">host</text>
+  <text x="100" y="320" text-anchor="middle" class="sub">(Pi CM0)</text>
+  <text x="100" y="352" text-anchor="middle" class="sub">/dev/ttyACM0</text>
+  <rect x="150" y="300" width="14" height="30" fill="#ddd" stroke="#222"/>
+  <text x="157" y="396" text-anchor="middle" class="net">USB</text>
+
+  <!-- USB link Cardputer -> Pro Micro -->
+  <path class="wire" d="M164 315 H300"/>
+  <text x="232" y="308" text-anchor="middle" class="net">USB (power + serial)</text>
+  <rect x="286" y="300" width="14" height="30" fill="#ddd" stroke="#222"/>
+
+  <!-- ===== Pro Micro ===== -->
+  <rect x="300" y="190" width="200" height="250" rx="10" class="chip"/>
+  <text x="400" y="182" text-anchor="middle" class="lblb">Pro Micro (ATmega32U4)</text>
+  <text x="400" y="430" text-anchor="middle" class="sub">native USB · ~33 × 18 mm</text>
+
+  <!-- USB pad on pro micro left -->
+  <text x="312" y="320" class="pin">USB</text>
+
+  <!-- right-side pins of pro micro -->
+  <!-- VCC -->
+  <circle cx="500" cy="225" r="4" class="node"/>
+  <text x="492" y="221" text-anchor="end" class="pin">VCC</text>
+  <!-- D2 (DATA) -->
+  <circle cx="500" cy="285" r="4" class="node"/>
+  <text x="492" y="281" text-anchor="end" class="pin">D2</text>
+  <!-- D3 (LED) -->
+  <circle cx="500" cy="345" r="4" class="node"/>
+  <text x="492" y="341" text-anchor="end" class="pin">D3</text>
+  <!-- GND -->
+  <circle cx="500" cy="405" r="4" class="node"/>
+  <text x="492" y="401" text-anchor="end" class="pin">GND</text>
+
+  <!-- ===== net rails ===== -->
+  <!-- VCC rail -->
+  <path class="vcc" d="M500 225 H690"/>
+  <text x="560" y="219" class="net" fill="#c0392b">VCC (+5V from USB)</text>
+
+  <!-- DATA line to cup -->
+  <path class="data" d="M500 285 H770"/>
+  <text x="512" y="279" class="net" fill="#2471a3">1-Wire DATA</text>
+
+  <!-- 4.7k pull-up: from VCC rail down to DATA line -->
+  <g>
+    <path class="vcc" d="M640 225 V250"/>
+    <!-- resistor zigzag -->
+    <path class="wire" d="M640 250 l0 4 l-10 4 l20 8 l-20 8 l20 8 l-10 4 l0 4" />
+    <path class="data" d="M640 290 V285"/>
+    <rect x="648" y="250" width="86" height="40" fill="none"/>
+    <text x="658" y="268" class="lblb">4.7 kΩ</text>
+    <text x="658" y="284" class="net">pull-up</text>
+    <circle cx="640" cy="285" r="4" class="node"/>
+    <circle cx="640" cy="225" r="4" class="node"/>
+  </g>
+
+  <!-- LED line: D3 -> 470R -> probe LED -->
+  <path class="led" d="M500 345 H560"/>
+  <!-- 470R resistor on LED line -->
+  <path class="led" d="M560 345 l4 0 l4 -10 l8 20 l8 -20 l8 20 l4 -10 l4 0" />
+  <text x="562" y="372" class="lblb" fill="#1e8449">470 Ω</text>
+  <path class="led" d="M600 345 H770"/>
+  <text x="648" y="339" class="net" fill="#1e8449">probe LED +</text>
+
+  <!-- GND rail -->
+  <path class="gnd" d="M500 405 H770"/>
+  <text x="560" y="399" class="net" fill="#2c3e50">GND</text>
+
+  <!-- ===== DS9092L probe ===== -->
+  <rect x="770" y="195" width="150" height="240" rx="10" class="probe"/>
+  <text x="845" y="187" text-anchor="middle" class="lblb">DS9092L probe</text>
+  <text x="845" y="430" text-anchor="middle" class="sub">M18 panel mount</text>
+
+  <!-- contact cup (DATA) -->
+  <circle cx="845" cy="270" r="30" fill="#fdf3e7" stroke="#784212" stroke-width="2.5"/>
+  <circle cx="845" cy="270" r="14" fill="#d7bfa6" stroke="#784212" stroke-width="2"/>
+  <text x="845" y="274" text-anchor="middle" class="net">cup</text>
+  <!-- DATA into cup -->
+  <path class="data" d="M770 285 H815 V285"/>
+  <path class="data" d="M815 285 V270 H815" />
+  <path class="data" d="M815 270 H815"/>
+  <path class="data" d="M770 285 H845 V300"/>
+  <circle cx="845" cy="285" r="4" class="node"/>
+  <text x="788" y="330" class="net" fill="#2471a3">DATA → cup</text>
+
+  <!-- LED inside probe -->
+  <circle cx="885" cy="355" r="9" fill="#abebc0" stroke="#1e8449" stroke-width="2"/>
+  <text x="885" y="378" text-anchor="middle" class="net" fill="#1e8449">LED</text>
+  <path class="led" d="M770 345 H885 V346"/>
+  <path class="gnd" d="M885 364 V405 H845"/>
+  <circle cx="885" cy="405" r="4" class="node"/>
+
+  <!-- GND to shell -->
+  <path class="gnd" d="M770 405 H845"/>
+  <rect x="820" y="400" width="50" height="10" fill="#d5dbdb" stroke="#2c3e50"/>
+  <text x="845" y="424" text-anchor="middle" class="net" fill="#2c3e50">shell = GND</text>
+
+  <!-- ===== legend ===== -->
+  <rect x="40" y="470" width="880" height="120" rx="6" fill="#fbfbfb" stroke="#ccc"/>
+  <text x="54" y="492" class="lblb">Legend / notes</text>
+  <line x1="54" y1="508" x2="94" y2="508" class="vcc"/>   <text x="102" y="512" class="lbl">VCC (+5 V, from host USB)</text>
+  <line x1="300" y1="508" x2="340" y2="508" class="data"/> <text x="348" y="512" class="lbl">1-Wire DATA (MCU D2 ↔ probe cup)</text>
+  <line x1="640" y1="508" x2="680" y2="508" class="gnd"/>  <text x="688" y="512" class="lbl">GND (and probe shell)</text>
+  <line x1="54" y1="532" x2="94" y2="532" class="led"/>   <text x="102" y="536" class="lbl">LED drive (MCU D3 → 470 Ω → green LED)</text>
+  <text x="440" y="536" class="lbl">One 4.7 kΩ pull-up serves the single 1-Wire bus.</text>
+  <text x="54" y="560" class="sub">Source fob and RW1990 blank touch the SAME cup — one bus, one pull-up. Clone only fobs you own / are authorized to.</text>
+  <text x="54" y="580" class="sub">SCAFFOLD: pin numbers (esp. the LED pin) and RW1990 write timing are from datasheets + arminjo/iButtonProgrammer — verify on the real board.</text>
+</svg>

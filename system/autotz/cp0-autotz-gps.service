@@ -1,0 +1,20 @@
+# Started alongside gpsd: waits (cheaply, one socket) for the first fix, sets the
+# timezone from it, exits. tzfpy is only loaded once a fix arrives.
+[Unit]
+Description=CardputerZero timezone from the first GPS fix
+After=gpsd.service
+BindsTo=gpsd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/cp0-autotz --watch-gps 900
+StateDirectory=cp0-autotz
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=80M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+
+[Install]
+WantedBy=gpsd.service

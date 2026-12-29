@@ -1,0 +1,1131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:07:29 -0800
+Subject: [PATCH] Bluetooth headphones: battery on the device row, a headphones
+ glyph in the top bar, pause when they go
+
+Settings shows a connected device's Battery1 charge (80%) in place of
+"connected". gh0st session follows BlueZ's audio devices and tells the
+shell with a headset 1|0 line; the bar draws a headphones glyph in
+Bluetooth's place. When the last audio device drops, every MPRIS player
+that plays is paused. Tests: fake BlueZ with Battery1, the row's text,
+the bar glyph, the session's headset tracking and the pause.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ assets/icons/headphones.svg                   |  13 ++
+ crates/gh0st-app/src/runtime.rs               |   1 +
+ crates/gh0st-core/src/status.rs               |   5 +
+ crates/gh0st-session/src/bluetooth.rs         | 147 ++++++++++++++++--
+ crates/gh0st-session/src/player.rs            |  36 +++++
+ crates/gh0st-session/src/run.rs               |  19 +++
+ crates/gh0st-settings/examples/mockups.rs     |   4 +
+ .../gh0st-settings/examples/setup_mockups.rs  |   1 +
+ crates/gh0st-settings/src/app.rs              |   1 +
+ crates/gh0st-settings/src/bluez.rs            |  34 ++++
+ crates/gh0st-settings/src/model/pages.rs      |  51 +++++-
+ crates/gh0st-settings/tests/bt_battery.rs     |  52 +++++++
+ .../gh0st-settings/tests/common/fakebluez.rs  |  61 +++++++-
+ crates/gh0st-shell/examples/mockups.rs        |   1 +
+ crates/gh0st-shell/src/home.rs                |   1 +
+ crates/gh0st-shell/src/prompt.rs              |   1 +
+ crates/gh0st-shell/src/run.rs                 |  15 ++
+ crates/gh0st-ui/examples/design.rs            |   1 +
+ crates/gh0st-ui/examples/updates.rs           |   1 +
+ crates/gh0st-ui/src/widgets.rs                |  47 +++++-
+ crates/gh0st/tests/bar_sim.rs                 |   2 +
+ 21 files changed, 466 insertions(+), 28 deletions(-)
+ create mode 100644 assets/icons/headphones.svg
+ create mode 100644 crates/gh0st-settings/tests/bt_battery.rs
+
+diff --git a/assets/icons/headphones.svg b/assets/icons/headphones.svg
+new file mode 100644
+index 0000000..4cee5b5
+--- /dev/null
++++ b/assets/icons/headphones.svg
+@@ -0,0 +1,13 @@
++<svg
++  xmlns="http://www.w3.org/2000/svg"
++  width="24"
++  height="24"
++  viewBox="0 0 24 24"
++  fill="none"
++  stroke="currentColor"
++  stroke-width="2"
++  stroke-linecap="round"
++  stroke-linejoin="round"
++>
++  <path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3" />
++</svg>
+diff --git a/crates/gh0st-app/src/runtime.rs b/crates/gh0st-app/src/runtime.rs
+index 259ebb9..dcfb940 100644
+--- a/crates/gh0st-app/src/runtime.rs
++++ b/crates/gh0st-app/src/runtime.rs
+@@ -2551,6 +2551,7 @@ impl Runtime {
+                     battery: self.bar.battery,
+                     net: self.bar.net,
+                     bluetooth: self.bar.bluetooth,
++                    headset: false,
+                     tools: false,
+                     notices: 0,
+                 };
+diff --git a/crates/gh0st-core/src/status.rs b/crates/gh0st-core/src/status.rs
+index b9fa962..d08a617 100644
+--- a/crates/gh0st-core/src/status.rs
++++ b/crates/gh0st-core/src/status.rs
+@@ -15,6 +15,11 @@ pub enum Net {
+     Hotspot,
+ }
+ 
++/// The session's line to the shell: `headset 1` while a Bluetooth audio
++/// device (headphones, a headset, a speaker) is connected, `headset 0` once
++/// none is. The session hears it from BlueZ; the shell has no bus.
++pub const HEADSET_LINE: &str = "headset";
++
+ /// Bluetooth is on while the first controller is up, which is what BlueZ
+ /// powering it means. sysfs has no file for that; HCIGETDEVINFO asks the
+ /// kernel and needs no privilege.
+diff --git a/crates/gh0st-session/src/bluetooth.rs b/crates/gh0st-session/src/bluetooth.rs
+index dd2fa71..224c777 100644
+--- a/crates/gh0st-session/src/bluetooth.rs
++++ b/crates/gh0st-session/src/bluetooth.rs
+@@ -6,6 +6,12 @@
+ //! plays sound, as a phone does. It follows the adapter's Powered on the
+ //! system bus and nothing else: no timer, and devices a scan finds never
+ //! reach it.
++//!
++//! It also knows whether such a device is connected now ([`Reconnect::headset`]):
++//! the shell's top bar shows it, and the players pause when the last one
++//! goes.
++
++use std::collections::BTreeMap;
+ 
+ use gh0st_dbus::bus::{self, Pending};
+ use gh0st_dbus::{Conn, Kind, Message, Value};
+@@ -27,11 +33,20 @@ enum Call {
+     Objects,
+ }
+ 
++/// A device BlueZ knows, as far as sound goes.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct Dev {
++    audio: bool,
++    connected: bool,
++}
++
+ #[derive(Default)]
+ pub struct Reconnect {
+     conn: Option<Conn>,
+     pending: Pending<Call>,
+     powered: bool,
++    /// Every device BlueZ has, by object path.
++    devices: BTreeMap<String, Dev>,
+ }
+ 
+ impl Reconnect {
+@@ -54,6 +69,11 @@ impl Reconnect {
+                 "type='signal',sender='{BLUEZ}',interface='{}',member='PropertiesChanged',arg0='{ADAPTER}'",
+                 bus::PROPERTIES
+             ),
++            format!(
++                "type='signal',sender='{BLUEZ}',interface='{}',member='PropertiesChanged',arg0='{DEVICE}'",
++                bus::PROPERTIES
++            ),
++            format!("type='signal',sender='{BLUEZ}',interface='{OBJECT_MANAGER}'"),
+             format!(
+                 "type='signal',sender='{}',member='NameOwnerChanged',arg0='{BLUEZ}'",
+                 bus::NAME
+@@ -75,6 +95,12 @@ impl Reconnect {
+         self.conn.as_ref().is_some_and(Conn::wants_write)
+     }
+ 
++    /// A device that plays sound is connected: headphones, a headset, a
++    /// speaker.
++    pub fn headset(&self) -> bool {
++        self.devices.values().any(|d| d.audio && d.connected)
++    }
++
+     fn call(&mut self, m: Message, tag: Call) {
+         let Some(c) = self.conn.as_mut() else { return };
+         if self.pending.send(c, m, tag).is_err() {
+@@ -122,10 +148,19 @@ impl Reconnect {
+                 }
+             }
+             Kind::Signal if m.is(bus::PROPERTIES, "PropertiesChanged") => {
+-                let on = m
+-                    .body
+-                    .get(1)
+-                    .and_then(|c| c.get("Powered"))
++                let iface = m.body.first().and_then(Value::as_str).unwrap_or("");
++                let Some(changed) = m.body.get(1) else { return };
++                if iface == DEVICE {
++                    if let Some(path) = m.path.as_deref() {
++                        update(self.devices.entry(path.to_string()).or_default(), changed);
++                    }
++                    return;
++                }
++                if iface != ADAPTER {
++                    return;
++                }
++                let on = changed
++                    .get("Powered")
+                     .map(Value::inner)
+                     .and_then(Value::as_bool);
+                 match on {
+@@ -134,8 +169,27 @@ impl Reconnect {
+                     None => {}
+                 }
+             }
+-            // bluetoothd started again.
++            Kind::Signal if m.is(OBJECT_MANAGER, "InterfacesAdded") => {
++                let path = m.body.first().and_then(Value::as_str);
++                let dev = m.body.get(1).and_then(|i| i.get(DEVICE));
++                if let (Some(path), Some(d)) = (path, dev) {
++                    update(self.devices.entry(path.to_string()).or_default(), d);
++                }
++            }
++            Kind::Signal if m.is(OBJECT_MANAGER, "InterfacesRemoved") => {
++                let path = m.body.first().and_then(Value::as_str).unwrap_or("");
++                let gone = m
++                    .body
++                    .get(1)
++                    .and_then(Value::as_array)
++                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(DEVICE)));
++                if gone {
++                    self.devices.remove(path);
++                }
++            }
++            // bluetoothd went, or started again: what it knew went with it.
+             Kind::Signal if m.is(bus::NAME, "NameOwnerChanged") => {
++                self.devices.clear();
+                 let new = m.body.get(2).and_then(Value::as_str).unwrap_or("");
+                 if !new.is_empty() {
+                     self.powered = false;
+@@ -150,15 +204,17 @@ impl Reconnect {
+     fn objects(&mut self, objects: &Value) {
+         let mut adapter_on = false;
+         let mut wanted = Vec::new();
++        self.devices.clear();
+         for (path, ifaces) in objects.entries() {
+             let Some(path) = path.as_str() else { continue };
+             if let Some(a) = ifaces.get(ADAPTER) {
+                 adapter_on |= flag(a, "Powered");
+             }
+-            if let Some(d) = ifaces.get(DEVICE)
+-                && comes_back(d)
+-            {
+-                wanted.push(path.to_string());
++            if let Some(d) = ifaces.get(DEVICE) {
++                update(self.devices.entry(path.to_string()).or_default(), d);
++                if comes_back(d) {
++                    wanted.push(path.to_string());
++                }
+             }
+         }
+         self.powered = adapter_on;
+@@ -179,16 +235,34 @@ fn flag(props: &Value, key: &str) -> bool {
+         .unwrap_or(false)
+ }
+ 
+-/// Paired, trusted, not connected, and it plays sound.
+-fn comes_back(d: &Value) -> bool {
+-    let audio = d
+-        .get("UUIDs")
++/// It plays sound, from its `UUIDs`; None when they aren't in `d`.
++fn plays_sound(d: &Value) -> Option<bool> {
++    d.get("UUIDs")
+         .map(Value::inner)
+         .and_then(Value::as_array)
+-        .is_some_and(|u| {
++        .map(|u| {
+             u.iter()
+                 .any(|u| u.as_str().is_some_and(|u| AUDIO.contains(&u)))
+-        });
++        })
++}
++
++/// A device's fields from BlueZ's properties, changed or all.
++fn update(dev: &mut Dev, d: &Value) {
++    if let Some(a) = plays_sound(d) {
++        dev.audio = a;
++    }
++    if let Some(c) = d
++        .get("Connected")
++        .map(Value::inner)
++        .and_then(Value::as_bool)
++    {
++        dev.connected = c;
++    }
++}
++
++/// Paired, trusted, not connected, and it plays sound.
++fn comes_back(d: &Value) -> bool {
++    let audio = plays_sound(d).unwrap_or(false);
+     flag(d, "Paired") && flag(d, "Trusted") && !flag(d, "Connected") && audio
+ }
+ 
+@@ -278,6 +352,49 @@ mod tests {
+         connects
+     }
+ 
++    fn connected(peer: &mut Conn, dev: &str, on: bool) {
++        let m = Message::signal(
++            &format!("/org/bluez/hci0/{dev}"),
++            bus::PROPERTIES,
++            "PropertiesChanged",
++        )
++        .arg(Value::str(DEVICE))
++        .arg(Value::props([("Connected", Value::Bool(on))]))
++        .arg(Value::strs::<&str>([]));
++        peer.send(m).unwrap();
++        peer.flush().unwrap();
++    }
++
++    #[test]
++    fn it_knows_while_a_device_that_plays_sound_is_connected() {
++        let (a, b) = gh0st_dbus::conn::pair().unwrap();
++        let mut peer = Conn::raw(b).unwrap();
++        let mut r = Reconnect::new(Conn::raw(a).unwrap());
++        round(&mut r, &mut peer, true);
++        assert!(r.headset(), "dev_ON plays sound and is connected");
++
++        connected(&mut peer, "dev_ON", false);
++        round(&mut r, &mut peer, true);
++        assert!(!r.headset(), "it dropped");
++
++        connected(&mut peer, "dev_PHONE", true);
++        round(&mut r, &mut peer, true);
++        assert!(!r.headset(), "a phone is no headset");
++
++        connected(&mut peer, "dev_SPEAKER", true);
++        round(&mut r, &mut peer, true);
++        assert!(r.headset());
++
++        let gone = Message::signal(bus::PATH, bus::NAME, "NameOwnerChanged")
++            .arg(Value::str(BLUEZ))
++            .arg(Value::str(":1.9"))
++            .arg(Value::str(""));
++        peer.send(gone).unwrap();
++        peer.flush().unwrap();
++        round(&mut r, &mut peer, true);
++        assert!(!r.headset(), "bluetoothd went, and its links with it");
++    }
++
+     #[test]
+     fn audio_devices_come_back_when_the_adapter_powers_on() {
+         let (a, b) = gh0st_dbus::conn::pair().unwrap();
+diff --git a/crates/gh0st-session/src/player.rs b/crates/gh0st-session/src/player.rs
+index aa2808a..8f4f079 100644
+--- a/crates/gh0st-session/src/player.rs
++++ b/crates/gh0st-session/src/player.rs
+@@ -163,6 +163,15 @@ impl Players {
+         })
+     }
+ 
++    /// Every player that plays now.
++    pub fn playing_names(&self) -> Vec<&str> {
++        self.list
++            .iter()
++            .filter(|p| p.status == Status::Playing)
++            .map(|p| p.name.as_str())
++            .collect()
++    }
++
+     /// The name a key goes to and the MPRIS method for `v`. The player
+     /// that shows, else the newest stopped one, so play starts it again.
+     pub fn call(&self, v: Verb) -> Option<(&str, &'static str)> {
+@@ -259,6 +268,15 @@ impl PlayerBus {
+         })
+     }
+ 
++    /// Pauses every player that plays, as a phone does when its headphones
++    /// go: what they played must not carry on out of the speaker.
++    pub fn pause_playing(&mut self, c: &mut Conn) {
++        for name in self.players.playing_names() {
++            let m = Message::call(name, PATH, IFACE, "Pause").flags(NO_REPLY);
++            let _ = c.send(m);
++        }
++    }
++
+     /// The shell's media key, to the player that shows. No player: nothing.
+     pub fn verb(&mut self, c: &mut Conn, v: Verb) {
+         if let Some((name, member)) = self.players.call(v) {
+@@ -519,6 +537,24 @@ mod tests {
+         assert_eq!(pb.sync(&mut ours), Some(None), "gone: nothing plays");
+     }
+ 
++    #[test]
++    fn a_dropped_headset_pauses_every_player_that_plays_and_only_those() {
++        let (a, b) = gh0st_dbus::conn::pair().unwrap();
++        let mut ours = Conn::raw(a).unwrap();
++        let mut peer = Conn::raw(b).unwrap();
++        let mut pb = PlayerBus::default();
++        up(&mut pb.players, A, ":1.4", "Playing", "Song");
++        up(&mut pb.players, B, ":1.5", "Paused", "Other");
++        pb.pause_playing(&mut ours);
++        ours.flush().unwrap();
++        peer.fill().unwrap();
++        let mut got = Vec::new();
++        while let Some(m) = peer.recv().unwrap() {
++            got.push((m.destination.clone(), m.member.clone(), m.no_reply()));
++        }
++        assert_eq!(got, [(Some(A.into()), Some("Pause".into()), true)]);
++    }
++
+     #[test]
+     fn names_are_capped() {
+         let mut p = Players::default();
+diff --git a/crates/gh0st-session/src/run.rs b/crates/gh0st-session/src/run.rs
+index 76f0480..dd52906 100644
+--- a/crates/gh0st-session/src/run.rs
++++ b/crates/gh0st-session/src/run.rs
+@@ -7,6 +7,7 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+ use gh0st_core::ident::{self, Who};
+ use gh0st_core::link::Link;
+ use gh0st_core::player::{LINE as PLAYER_LINE, Playing, Verb};
++use gh0st_core::status::HEADSET_LINE;
+ use gh0st_dbus::{Conn, Kind, Message, Value, bus};
+ 
+ use crate::bluetooth::Reconnect;
+@@ -55,6 +56,8 @@ struct Session {
+     power: Power,
+     /// Bluetooth audio devices connect again when the adapter powers on.
+     bluetooth: Reconnect,
++    /// What the shell was last told: a Bluetooth audio device is connected.
++    headset: bool,
+     /// The media players, for the shell's lock screen and media keys.
+     player: PlayerBus,
+     /// The CPU mode's rule folder, for Power Saver.
+@@ -178,6 +181,7 @@ pub fn main(args: &[String]) -> i32 {
+         } else {
+             Reconnect::open()
+         },
++        headset: false,
+         player: PlayerBus::default(),
+         #[cfg(target_os = "linux")]
+         rules_watch: gh0st_core::status::Watch::dirs(&[std::path::Path::new(monitor::RULES)]).ok(),
+@@ -566,7 +570,22 @@ impl Session {
+         }
+     }
+ 
++    /// Tells the shell when a Bluetooth audio device came or the last one
++    /// went, and pauses what played on it then.
++    fn sync_headset(&mut self) {
++        let on = self.bluetooth.headset();
++        if on == self.headset {
++            return;
++        }
++        self.headset = on;
++        self.say(&[HEADSET_LINE, if on { "1" } else { "0" }]);
++        if !on {
++            self.player.pause_playing(&mut self.bus);
++        }
++    }
++
+     fn flush_out(&mut self) -> gh0st_dbus::Result<()> {
++        self.sync_headset();
+         self.sync_player();
+         let signals: Vec<Message> = std::mem::take(&mut self.notes.out)
+             .into_iter()
+diff --git a/crates/gh0st-settings/examples/mockups.rs b/crates/gh0st-settings/examples/mockups.rs
+index 0004bd5..5338acf 100644
+--- a/crates/gh0st-settings/examples/mockups.rs
++++ b/crates/gh0st-settings/examples/mockups.rs
+@@ -234,6 +234,7 @@ fn sample_state() -> State {
+                 icon: "audio-headset".into(),
+                 paired: true,
+                 connected: true,
++                battery: Some(80),
+             },
+             Device {
+                 path: "/org/bluez/hci0/dev_F4_7B_09_22_10_01".into(),
+@@ -242,6 +243,7 @@ fn sample_state() -> State {
+                 icon: "input-keyboard".into(),
+                 paired: true,
+                 connected: false,
++                battery: None,
+             },
+             Device {
+                 path: "/org/bluez/hci0/dev_5C_EA_1D_8A_3B_70".into(),
+@@ -250,6 +252,7 @@ fn sample_state() -> State {
+                 icon: "input-gaming".into(),
+                 paired: false,
+                 connected: false,
++                battery: None,
+             },
+         ],
+         zone: "Europe/London".into(),
+@@ -369,6 +372,7 @@ fn scene(t: &Theme, st: &State, id: PageId, selected: usize, dialog: Option<Dial
+             Net::Wifi(3)
+         },
+         bluetooth: st.bt_on,
++        headset: false,
+         tools: false,
+         notices: 0,
+     };
+diff --git a/crates/gh0st-settings/examples/setup_mockups.rs b/crates/gh0st-settings/examples/setup_mockups.rs
+index e950c74..f778bb6 100644
+--- a/crates/gh0st-settings/examples/setup_mockups.rs
++++ b/crates/gh0st-settings/examples/setup_mockups.rs
+@@ -51,6 +51,7 @@ fn top(c: &mut Canvas, t: &Theme, title: &str, context: &str, net: Net) {
+         }),
+         net,
+         bluetooth: false,
++        headset: false,
+         tools: false,
+         notices: 0,
+     };
+diff --git a/crates/gh0st-settings/src/app.rs b/crates/gh0st-settings/src/app.rs
+index 7614702..36ec1d1 100644
+--- a/crates/gh0st-settings/src/app.rs
++++ b/crates/gh0st-settings/src/app.rs
+@@ -2113,6 +2113,7 @@ impl Settings {
+                 icon: d.icon.clone(),
+                 paired: d.paired,
+                 connected: d.connected,
++                battery: d.battery,
+             })
+             .collect();
+     }
+diff --git a/crates/gh0st-settings/src/bluez.rs b/crates/gh0st-settings/src/bluez.rs
+index ef72685..5235d81 100644
+--- a/crates/gh0st-settings/src/bluez.rs
++++ b/crates/gh0st-settings/src/bluez.rs
+@@ -19,6 +19,9 @@ use gh0st_dbus::{Conn, Kind, Message, Value};
+ const BLUEZ: &str = "org.bluez";
+ const ADAPTER: &str = "org.bluez.Adapter1";
+ const DEVICE: &str = "org.bluez.Device1";
++/// A device's charge, where it tells one: AirPods through their headset
++/// link (PipeWire hands it to BlueZ), many others over LE.
++const BATTERY: &str = "org.bluez.Battery1";
+ const AGENT_MANAGER: &str = "org.bluez.AgentManager1";
+ const AGENT_IFACE: &str = "org.bluez.Agent1";
+ const OBJECT_MANAGER: &str = "org.freedesktop.DBus.ObjectManager";
+@@ -53,6 +56,8 @@ pub struct Dev {
+     /// BlueZ dropped it some 30 s after the scan, as it does with what it
+     /// never paired. It stays listed; pairing it looks for it again.
+     pub gone: bool,
++    /// Its charge in percent, while BlueZ has one.
++    pub battery: Option<u8>,
+ }
+ 
+ impl Dev {
+@@ -565,6 +570,7 @@ impl Bluez {
+             if let Some(d) = ifaces.get(DEVICE) {
+                 let mut dev = Dev {
+                     path: path.to_string(),
++                    battery: ifaces.get(BATTERY).and_then(percent),
+                     ..Dev::default()
+                 };
+                 update(&mut dev, d);
+@@ -604,6 +610,14 @@ impl Bluez {
+                         }
+                     }
+                     out.push(Event::Changed);
++                } else if iface == BATTERY {
++                    if let (Some(p), Some(d)) = (
++                        percent(changed),
++                        self.devices.iter_mut().find(|d| d.path == path),
++                    ) {
++                        d.battery = Some(p);
++                        out.push(Event::Changed);
++                    }
+                 } else if iface == DEVICE {
+                     self.device_changed(path, changed, out);
+                     let gone = m.body.get(2).and_then(Value::as_array).unwrap_or(&[]);
+@@ -624,6 +638,12 @@ impl Bluez {
+                     self.device_changed(path, d, out);
+                     out.push(Event::Changed);
+                 }
++                if let Some(p) = ifaces.get(BATTERY).and_then(percent)
++                    && let Some(d) = self.devices.iter_mut().find(|d| d.path == path)
++                {
++                    d.battery = Some(p);
++                    out.push(Event::Changed);
++                }
+                 if let Some(a) = ifaces.get(ADAPTER)
+                     && self.adapter.is_none()
+                 {
+@@ -642,6 +662,12 @@ impl Bluez {
+                         .and_then(Value::as_array)
+                         .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(i)))
+                 };
++                if gone(BATTERY)
++                    && let Some(d) = self.devices.iter_mut().find(|d| d.path == path)
++                {
++                    d.battery = None;
++                    out.push(Event::Changed);
++                }
+                 if gone(DEVICE) {
+                     if self.bonding.as_ref().is_some_and(|b| b.0 == path) {
+                         self.bond_lost(None, out);
+@@ -1021,6 +1047,14 @@ fn flag(props: &Value, key: &str) -> Option<bool> {
+     prop(props, key).and_then(Value::as_bool)
+ }
+ 
++/// Battery1's `Percentage`, a byte, kept to 0-100.
++fn percent(props: &Value) -> Option<u8> {
++    match prop(props, "Percentage")? {
++        Value::Byte(p) => Some((*p).min(100)),
++        v => v.as_u32().map(|p| p.min(100) as u8),
++    }
++}
++
+ fn prop_str(props: &Value, key: &str) -> Option<String> {
+     prop(props, key).and_then(Value::as_str).map(String::from)
+ }
+diff --git a/crates/gh0st-settings/src/model/pages.rs b/crates/gh0st-settings/src/model/pages.rs
+index 4ccc991..1ad2026 100644
+--- a/crates/gh0st-settings/src/model/pages.rs
++++ b/crates/gh0st-settings/src/model/pages.rs
+@@ -113,6 +113,8 @@ pub struct Device {
+     pub icon: String,
+     pub paired: bool,
+     pub connected: bool,
++    /// Its charge in percent, where it tells one (AirPods do).
++    pub battery: Option<u8>,
+ }
+ 
+ impl Device {
+@@ -1359,18 +1361,24 @@ fn bluetooth(s: &State) -> Vec<Item> {
+     for d in &s.devices {
+         let busy = s.bt_busy.as_ref().filter(|b| b.0 == d.path);
+         let state = if let Some((_, word)) = busy {
+-            word
++            word.to_string()
+         } else if d.connected {
+-            "Connected"
++            // The check says connected; a charge, where there is one, says
++            // more in less room, as the top bar puts it: "87%". A long
++            // name elides first, and the word with it would go too.
++            match d.battery {
++                Some(p) => format!("{p}%"),
++                None => "Connected".into(),
++            }
+         } else if d.paired {
+-            "Paired"
++            "Paired".into()
+         } else {
+-            ""
++            String::new()
+         };
+         out.push(Item {
+             icon: Some(super::bt::icon(&d.icon, d.connected)),
+             label: d.label(),
+-            value: Value::Text(state.into()),
++            value: Value::Text(state),
+             act: Act::Run(Command::Device(d.path.clone())),
+             danger: false,
+         });
+@@ -2861,6 +2869,39 @@ mod tests {
+         assert_eq!(p.item(1).unwrap().act, Act::Open(PageId::TimeZone(None)));
+     }
+ 
++    #[test]
++    fn a_connected_headset_shows_its_charge() {
++        let dev = |name: &str, connected, battery| Device {
++            path: format!("/org/bluez/hci0/dev_{name}"),
++            name: name.into(),
++            icon: "audio-headset".into(),
++            paired: true,
++            connected,
++            battery,
++            ..Device::default()
++        };
++        let s = State {
++            bt_on: true,
++            devices: vec![
++                dev("AirPods", true, Some(80)),
++                dev("Buds", true, None),
++                dev("Old", false, Some(40)),
++            ],
++            ..State::default()
++        };
++        let p = build(&PageId::Bluetooth, &s);
++        let values: Vec<Value> = (1..4).map(|i| p.item(i).unwrap().value.clone()).collect();
++        assert_eq!(
++            values,
++            [
++                Value::Text("80%".into()),
++                Value::Text("Connected".into()),
++                Value::Text("Paired".into()),
++            ],
++            "a charge shows only while it is connected"
++        );
++    }
++
+     #[test]
+     fn the_folder_page_offers_none_home_s_folders_and_a_new_one() {
+         let mut s = State::default();
+diff --git a/crates/gh0st-settings/tests/bt_battery.rs b/crates/gh0st-settings/tests/bt_battery.rs
+new file mode 100644
+index 0000000..cf40a94
+--- /dev/null
++++ b/crates/gh0st-settings/tests/bt_battery.rs
+@@ -0,0 +1,52 @@
++//! A headset's charge on its row: BlueZ's Battery1, which PipeWire fills
++//! for AirPods over their headset link, shows in place of "Connected"
++//! (the check says that), follows each change, and goes when the interface
++//! does. The row stays inside the design rules with a long name.
++
++use gh0st_app::testing::Driver;
++use gh0st_settings::app::Settings;
++
++mod common;
++use common::fakebluez::{self, Dev};
++
++fn frame(d: &mut Driver) -> Vec<gh0st_ui::Color> {
++    d.frame().pixels().to_vec()
++}
++
++#[test]
++fn a_headset_s_charge_shows_follows_and_goes() {
++    common::stub_tools();
++    let mut pods = Dev::new("AA:BB:CC:DD:EE:02", "AirPods Pro of the long name");
++    pods.icon = "audio-headset".into();
++    pods.paired = true;
++    pods.connected = true;
++    pods.battery = Some(80);
++    let path = pods.path.clone();
++    let (conn, bluez) = fakebluez::start(true, vec![pods]);
++
++    let mut d = Driver::new(Settings::new().with_bluez(conn));
++    d.jobs(2000).pump(200);
++    d.keys("x\nx\nx\nenter").pump(200);
++    assert_eq!(d.title(), "Bluetooth");
++    assert!(d.lint().is_empty(), "{:?}", d.lint());
++    let at_80 = frame(&mut d);
++
++    bluez.charge(&path, Some(35));
++    d.pump(300);
++    let at_35 = frame(&mut d);
++    assert_ne!(at_80, at_35, "a new charge redraws the row");
++
++    bluez.charge(&path, None);
++    d.pump(300);
++    let none = frame(&mut d);
++    assert_ne!(at_35, none, "the charge goes with Battery1");
++    assert!(d.lint().is_empty(), "{:?}", d.lint());
++
++    bluez.charge(&path, Some(80));
++    d.pump(300);
++    assert_eq!(
++        frame(&mut d),
++        at_80,
++        "Battery1 back: the same row as before"
++    );
++}
+diff --git a/crates/gh0st-settings/tests/common/fakebluez.rs b/crates/gh0st-settings/tests/common/fakebluez.rs
+index dee6f2d..ef6fd35 100644
+--- a/crates/gh0st-settings/tests/common/fakebluez.rs
++++ b/crates/gh0st-settings/tests/common/fakebluez.rs
+@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
+ 
+ pub const ADAPTER: &str = "/org/bluez/hci0";
+ const DEVICE: &str = "org.bluez.Device1";
++const BATTERY: &str = "org.bluez.Battery1";
+ const PROPS: &str = "org.freedesktop.DBus.Properties";
+ const OM: &str = "org.freedesktop.DBus.ObjectManager";
+ 
+@@ -33,6 +34,8 @@ pub struct Dev {
+     pub bonds_late: bool,
+     /// That pairing keeps its keys: BlueZ's `Bonded`.
+     pub keeps_keys: bool,
++    /// Its `Battery1` charge, as PipeWire gives BlueZ one for AirPods.
++    pub battery: Option<u8>,
+ }
+ 
+ impl Dev {
+@@ -50,6 +53,7 @@ impl Dev {
+             bonds: false,
+             bonds_late: false,
+             keeps_keys: true,
++            battery: None,
+         }
+     }
+ }
+@@ -65,6 +69,7 @@ pub struct Fake {
+     pub log: Arc<Mutex<Vec<String>>>,
+     scan_refuse: Arc<Mutex<Option<&'static str>>>,
+     drops: Arc<Mutex<Vec<String>>>,
++    charges: Arc<Mutex<Vec<(String, Option<u8>)>>>,
+     stop: Arc<AtomicBool>,
+     thread: Option<std::thread::JoinHandle<()>>,
+ }
+@@ -88,6 +93,12 @@ impl Fake {
+     pub fn drop_link(&self, path: &str) {
+         self.drops.lock().unwrap().push(path.into());
+     }
++
++    /// The device at `path` reports a charge, or stops having one (its
++    /// `Battery1` goes, as when its headset link closes).
++    pub fn charge(&self, path: &str, percent: Option<u8>) {
++        self.charges.lock().unwrap().push((path.into(), percent));
++    }
+ }
+ 
+ impl Drop for Fake {
+@@ -109,6 +120,8 @@ pub fn start(powered: bool, devices: Vec<Dev>) -> (Conn, Fake) {
+     let scan_refuse2 = scan_refuse.clone();
+     let drops = Arc::new(Mutex::new(Vec::<String>::new()));
+     let drops2 = drops.clone();
++    let charges = Arc::new(Mutex::new(Vec::<(String, Option<u8>)>::new()));
++    let charges2 = charges.clone();
+     let thread = std::thread::spawn(move || {
+         let mut conn = Conn::raw(b).unwrap();
+         let mut st = State {
+@@ -133,6 +146,39 @@ pub fn start(powered: bool, devices: Vec<Dev>) -> (Conn, Fake) {
+                 }
+                 changed(&mut conn, &path, DEVICE, "Connected", Value::Bool(false));
+             }
++            for (path, p) in std::mem::take(&mut *charges2.lock().unwrap()) {
++                let had = st
++                    .devices
++                    .iter()
++                    .find(|d| d.path == path)
++                    .and_then(|d| d.battery);
++                if let Some(d) = st.devices.iter_mut().find(|d| d.path == path) {
++                    d.battery = p;
++                }
++                match (had, p) {
++                    (Some(_), Some(p)) => {
++                        changed(&mut conn, &path, BATTERY, "Percentage", Value::Byte(p));
++                    }
++                    (None, Some(p)) => {
++                        let ifaces = Value::dict(
++                            Ty::Str,
++                            props_ty(),
++                            [(Value::str(BATTERY), battery_props(p))],
++                        );
++                        let s = Message::signal("/", OM, "InterfacesAdded")
++                            .arg(Value::path(&path))
++                            .arg(ifaces);
++                        let _ = conn.send(s);
++                    }
++                    (Some(_), None) => {
++                        let s = Message::signal("/", OM, "InterfacesRemoved")
++                            .arg(Value::path(&path))
++                            .arg(Value::strs([BATTERY]));
++                        let _ = conn.send(s);
++                    }
++                    (None, None) => {}
++                }
++            }
+             let _ = conn.flush();
+         }
+     });
+@@ -142,6 +188,7 @@ pub fn start(powered: bool, devices: Vec<Dev>) -> (Conn, Fake) {
+             log,
+             scan_refuse,
+             drops,
++            charges,
+             stop,
+             thread: Some(thread),
+         },
+@@ -174,6 +221,10 @@ fn dev_props(d: &Dev, rssi: bool) -> Value {
+     Value::props(p)
+ }
+ 
++fn battery_props(p: u8) -> Value {
++    Value::props([("Percentage", Value::Byte(p))])
++}
++
+ fn objects(st: &State) -> Value {
+     let adapter = Value::dict(
+         Ty::Str,
+@@ -189,11 +240,11 @@ fn objects(st: &State) -> Value {
+     );
+     let mut all = vec![(Value::path(ADAPTER), adapter)];
+     for d in st.devices.iter().filter(|d| !d.hidden) {
+-        let ifaces = Value::dict(
+-            Ty::Str,
+-            props_ty(),
+-            [(Value::str(DEVICE), dev_props(d, false))],
+-        );
++        let mut i = vec![(Value::str(DEVICE), dev_props(d, false))];
++        if let Some(p) = d.battery {
++            i.push((Value::str(BATTERY), battery_props(p)));
++        }
++        let ifaces = Value::dict(Ty::Str, props_ty(), i);
+         all.push((Value::path(&d.path), ifaces));
+     }
+     Value::dict(Ty::Path, ifaces_ty(), all)
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index 1883d82..e5788d5 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -86,6 +86,7 @@ fn status<'a>(dock: &'a [Visual<'a>], front: Option<usize>, title: &'a str) -> S
+         }),
+         net: Net::Wifi(3),
+         bluetooth: true,
++        headset: false,
+         tools: false,
+         notices: 0,
+     }
+diff --git a/crates/gh0st-shell/src/home.rs b/crates/gh0st-shell/src/home.rs
+index b2df805..02a1d39 100644
+--- a/crates/gh0st-shell/src/home.rs
++++ b/crates/gh0st-shell/src/home.rs
+@@ -2279,6 +2279,7 @@ mod tests {
+             battery: None,
+             net: widgets::Net::None,
+             bluetooth: false,
++            headset: false,
+             tools: false,
+             notices: 0,
+         };
+diff --git a/crates/gh0st-shell/src/prompt.rs b/crates/gh0st-shell/src/prompt.rs
+index d4359fd..a167f7c 100644
+--- a/crates/gh0st-shell/src/prompt.rs
++++ b/crates/gh0st-shell/src/prompt.rs
+@@ -811,6 +811,7 @@ mod tests {
+                 battery: None,
+                 net: gh0st_ui::widgets::Net::Wifi(3),
+                 bluetooth: false,
++                headset: false,
+                 tools: false,
+                 notices: 0,
+             };
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index 5dbadf5..1bbcf74 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -480,6 +480,8 @@ struct Shell {
+     low: LowBattery,
+     net: Net,
+     bluetooth: bool,
++    /// A Bluetooth audio device is connected, as the session says.
++    bt_audio: bool,
+     /// Network tools running now (`/run/gh0st-nettools`): the bar's mark,
+     /// and the tool beside its app's name in the switcher.
+     tools: Vec<nettools::Running>,
+@@ -794,6 +796,7 @@ impl Shell {
+             low: LowBattery::default(),
+             net: Net::None,
+             bluetooth: false,
++            bt_audio: false,
+             tools: nettools::running(Path::new(nettools::JOBS)),
+             clock: "--:--".into(),
+             clock_at: 0,
+@@ -1323,6 +1326,10 @@ impl Shell {
+                             self.ask_account(id, pid.parse().unwrap_or(0), app);
+                         }
+                     }
++                    Some(status::HEADSET_LINE) => {
++                        self.bt_audio = m.get(1).is_some_and(|v| v == "1");
++                        self.dirty = true;
++                    }
+                     Some(playing::LINE) => {
+                         self.playing = Playing::parse(&m[1..]);
+                         if self.screen == Screen::Locked {
+@@ -3126,6 +3133,7 @@ impl Shell {
+             battery: self.battery,
+             net: self.net,
+             bluetooth: self.bluetooth,
++            headset: self.bt_audio,
+             tools: !self.tools.is_empty(),
+             notices: self.notices.len().min(u8::MAX as usize) as u8,
+         }
+@@ -4370,6 +4378,7 @@ impl Shell {
+         let t = self.t;
+         let mut bar = status_of("", self.battery, self.net, &[], None);
+         bar.bluetooth = self.bluetooth;
++        bar.headset = self.bt_audio;
+         bar.tools = !self.tools.is_empty();
+         let date = rt::date_text();
+         let wait = self.tries.wait(password::boottime());
+@@ -5552,6 +5561,7 @@ impl Shell {
+                 status.icon = widgets::BACK_ICON;
+                 status.title = NOTICES_TITLE;
+                 status.bluetooth = self.bluetooth;
++                status.headset = self.bt_audio;
+                 status.tools = !self.tools.is_empty();
+                 status.notices = self.notices.len().min(u8::MAX as usize) as u8;
+                 return find(widgets::status_spots(&self.t, &status))
+@@ -5567,6 +5577,7 @@ impl Shell {
+             .collect();
+         let mut status = status_of(&self.clock, self.battery, self.net, &dock, Some(front));
+         status.bluetooth = self.bluetooth;
++        status.headset = self.bt_audio;
+         status.tools = !self.tools.is_empty();
+         status.notices = self.notices.len().min(u8::MAX as usize) as u8;
+         let folder = self
+@@ -7036,6 +7047,7 @@ impl Shell {
+         self.canvas.set_backdrop(ground);
+         let mut status = status_of(&clock, self.battery, self.net, &dock, front);
+         status.bluetooth = self.bluetooth;
++        status.headset = self.bt_audio;
+         status.tools = !self.tools.is_empty();
+         status.notices = self.notices.len().min(u8::MAX as usize) as u8;
+         match self.screen {
+@@ -7592,6 +7604,7 @@ struct BarKey {
+     battery: Option<Reading>,
+     net: Net,
+     bluetooth: bool,
++    headset: bool,
+     tools: bool,
+     notices: u8,
+ }
+@@ -7630,6 +7643,7 @@ fn bar_status(k: &BarKey) -> Status<'_> {
+     status.front_tab = b.front_tab as usize;
+     status.item = (!b.status.is_empty()).then_some((b.status.as_str(), tone));
+     status.bluetooth = k.bluetooth;
++    status.headset = k.headset;
+     status.tools = k.tools;
+     status.notices = k.notices;
+     status
+@@ -7663,6 +7677,7 @@ fn status_of<'a>(
+             Net::Hotspot => widgets::Net::Hotspot,
+         },
+         bluetooth: false,
++        headset: false,
+         tools: false,
+         notices: 0,
+     }
+diff --git a/crates/gh0st-ui/examples/design.rs b/crates/gh0st-ui/examples/design.rs
+index e867369..d450e4f 100644
+--- a/crates/gh0st-ui/examples/design.rs
++++ b/crates/gh0st-ui/examples/design.rs
+@@ -38,6 +38,7 @@ fn top<'a>(icon: &'a str, title: &'a str) -> Status<'a> {
+         }),
+         net: Net::Wifi(3),
+         bluetooth: false,
++        headset: false,
+         tools: false,
+         notices: 0,
+     }
+diff --git a/crates/gh0st-ui/examples/updates.rs b/crates/gh0st-ui/examples/updates.rs
+index 578d3d3..fc6bc47 100644
+--- a/crates/gh0st-ui/examples/updates.rs
++++ b/crates/gh0st-ui/examples/updates.rs
+@@ -35,6 +35,7 @@ fn top<'a>(icon: &'a str, title: &'a str) -> Status<'a> {
+         }),
+         net: Net::Wifi(3),
+         bluetooth: false,
++        headset: false,
+         tools: false,
+         notices: 0,
+     }
+diff --git a/crates/gh0st-ui/src/widgets.rs b/crates/gh0st-ui/src/widgets.rs
+index f9c94a3..a49d4a0 100644
+--- a/crates/gh0st-ui/src/widgets.rs
++++ b/crates/gh0st-ui/src/widgets.rs
+@@ -78,6 +78,9 @@ pub struct Status<'a> {
+     pub net: Net,
+     /// The controller is up.
+     pub bluetooth: bool,
++    /// Bluetooth headphones (or a headset, a speaker) are connected: their
++    /// glyph takes Bluetooth's place.
++    pub headset: bool,
+     /// A Network tool runs with the network caps: a radar, so it is
+     /// never on unseen.
+     pub tools: bool,
+@@ -241,7 +244,7 @@ fn on_fill(t: &Theme) -> (Color, Color) {
+ /// the title does not fit, the context goes first, then Bluetooth, then the
+ /// title shortens; the clock and battery always stay.
+ pub fn status_bar(c: &mut Canvas, t: &Theme, s: &Status) {
+-    if !draw_status(c, t, s, s.bluetooth, None) {
++    if !draw_status(c, t, s, s.bluetooth || s.headset, None) {
+         draw_status(c, t, s, false, None);
+     }
+ }
+@@ -261,7 +264,7 @@ pub enum BarSpot {
+ pub fn status_spots(t: &Theme, s: &Status) -> Vec<(Rect, BarSpot)> {
+     let mut c = Canvas::new(t.m.width, t.m.bar_h);
+     let mut spots = Vec::new();
+-    if !draw_status(&mut c, t, s, s.bluetooth, Some(&mut spots)) {
++    if !draw_status(&mut c, t, s, s.bluetooth || s.headset, Some(&mut spots)) {
+         spots.clear();
+         draw_status(&mut c, t, s, false, Some(&mut spots));
+     }
+@@ -333,7 +336,8 @@ fn draw_status(
+     }
+     if bluetooth {
+         x -= 12;
+-        icon::draw(c, "bluetooth", IconSize::Tiny, x, glyph_y, t.c.muted);
++        let glyph = if s.headset { "headphones" } else { "bluetooth" };
++        icon::draw(c, glyph, IconSize::Tiny, x, glyph_y, t.c.muted);
+         x -= gap;
+     }
+     if let Some((word, _)) = s.item {
+@@ -2993,6 +2997,7 @@ mod tests {
+             battery: Some(Battery { percent, charging }),
+             net: Net::Wifi(3),
+             bluetooth: true,
++            headset: false,
+             tools: false,
+             notices: 0,
+         };
+@@ -3000,6 +3005,41 @@ mod tests {
+         c
+     }
+ 
++    #[test]
++    fn headphones_take_bluetooth_s_place_in_the_bar() {
++        let t = Theme::new(PALETTES[0]);
++        let draw = |bluetooth, headset| {
++            let mut c = Canvas::new(t.m.width, t.m.bar_h);
++            let s = Status {
++                dock: &[],
++                front: None,
++                icon: "",
++                title: "",
++                context: "",
++                tabs: &[],
++                front_tab: 0,
++                item: None,
++                clock: "12:00",
++                battery: None,
++                net: Net::None,
++                bluetooth,
++                headset,
++                tools: false,
++                notices: 0,
++            };
++            status_bar(&mut c, &t, &s);
++            c
++        };
++        let rows = |c: &Canvas| {
++            (0..t.m.bar_h)
++                .map(|y| c.row(y).to_vec())
++                .collect::<Vec<_>>()
++        };
++        let (off, bt, pods) = (draw(false, false), draw(true, false), draw(true, true));
++        assert_ne!(rows(&bt), rows(&off), "bluetooth draws its glyph");
++        assert_ne!(rows(&pods), rows(&bt), "headphones draw theirs instead");
++    }
++
+     #[test]
+     fn the_bars_spots_are_where_it_draws_them() {
+         let t = Theme::new(PALETTES[0]);
+@@ -3020,6 +3060,7 @@ mod tests {
+             battery: None,
+             net: Net::None,
+             bluetooth: false,
++            headset: false,
+             tools: false,
+             notices: 3,
+         };
+diff --git a/crates/gh0st/tests/bar_sim.rs b/crates/gh0st/tests/bar_sim.rs
+index 25ffb22..85ae6fb 100644
+--- a/crates/gh0st/tests/bar_sim.rs
++++ b/crates/gh0st/tests/bar_sim.rs
+@@ -217,6 +217,7 @@ fn bar_slot(n: usize, dock: usize) -> (i32, i32) {
+         battery: None,
+         net: Net::None,
+         bluetooth: false,
++        headset: false,
+         tools: false,
+         notices: 0,
+     };
+@@ -529,6 +530,7 @@ fn bell(t: &gh0st_ui::theme::Theme) -> (i32, i32) {
+         battery: None,
+         net: Net::None,
+         bluetooth: false,
++        headset: false,
+         tools: false,
+         notices: 1,
+     };
+-- 
+2.56.1
+

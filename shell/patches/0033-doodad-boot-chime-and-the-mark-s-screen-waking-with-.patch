@@ -1,0 +1,1047 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:39:36 -0800
+Subject: [PATCH] doodad: boot chime and the mark's screen waking with it; Esc
+ held 1.5 s closes
+
+The chime is made in code (Sound::Boot, mod chime): E5 then A5, pulse
+waves through 'oo' and 'a' formants, a chip bell over the second. gh0st
+boot plays it to the codec once the card is up and lights the mark's
+little screen on its accent; it fades into a blinking cursor. Sounds
+off: no chime, the screen lights alone. /run/gh0st-chimed keeps the
+shell's first lock from chiming again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-app/src/key.rs            |   2 +-
+ crates/gh0st-app/src/page.rs           |   2 +-
+ crates/gh0st-app/src/runtime.rs        |   2 +-
+ crates/gh0st-core/src/esc.rs           |  62 +++----
+ crates/gh0st-core/src/sound.rs         | 155 ++++++++++++++--
+ crates/gh0st-shell/examples/mockups.rs |  14 ++
+ crates/gh0st-shell/src/run.rs          |   6 +-
+ crates/gh0st-shell/src/splash.rs       | 136 +++++++++++++-
+ crates/gh0st-ui/examples/design.rs     |   2 +-
+ crates/gh0st-ui/src/icon.rs            |   8 +
+ crates/gh0st/src/boot.rs               | 235 ++++++++++++++++++++++---
+ crates/gh0st/tests/bar_sim.rs          |  14 +-
+ crates/gh0st/tests/lock_sim.rs         |   2 +-
+ 13 files changed, 555 insertions(+), 85 deletions(-)
+
+diff --git a/crates/gh0st-app/src/key.rs b/crates/gh0st-app/src/key.rs
+index 8ee33d2..9fbe609 100644
+--- a/crates/gh0st-app/src/key.rs
++++ b/crates/gh0st-app/src/key.rs
+@@ -27,7 +27,7 @@ pub enum Key {
+     Enter,
+     /// Esc, or 4 when not typing, as template apps have it. The SDK goes
+     /// back a page on it unless [`Page::back`] says no. It never closes the
+-    /// first page: Esc held 3 s, the shell closes the app.
++    /// first page: Esc held 1.5 s, the shell closes the app.
+     ///
+     /// [`Page::back`]: crate::Page::back
+     Back,
+diff --git a/crates/gh0st-app/src/page.rs b/crates/gh0st-app/src/page.rs
+index 44799f2..600873f 100644
+--- a/crates/gh0st-app/src/page.rs
++++ b/crates/gh0st-app/src/page.rs
+@@ -86,7 +86,7 @@ pub trait Page {
+ 
+     /// Esc, or 4, was pressed: go back one step. Return false to stay, for
+     /// example after leaving a mode. The default closes the page. The
+-    /// first page stays: Esc held 3 s is how the shell closes an app.
++    /// first page stays: Esc held 1.5 s is how the shell closes an app.
+     fn back(&mut self, cx: &mut Cx) -> bool {
+         let _ = cx;
+         true
+diff --git a/crates/gh0st-app/src/runtime.rs b/crates/gh0st-app/src/runtime.rs
+index c419e3a..259ebb9 100644
+--- a/crates/gh0st-app/src/runtime.rs
++++ b/crates/gh0st-app/src/runtime.rs
+@@ -1687,7 +1687,7 @@ impl Runtime {
+     }
+ 
+     /// Esc or 4: the page goes back a step if it can. The first page stays:
+-    /// closing is the shell's, Esc held 3 s, and this asks it to say so.
++    /// closing is the shell's, Esc held 1.5 s, and this asks it to say so.
+     fn back(&mut self, top: usize, code: u16, now: u64) {
+         let page = &mut self.stack[top];
+         let close = page.back(&mut Cx { s: &mut self.s });
+diff --git a/crates/gh0st-core/src/esc.rs b/crates/gh0st-core/src/esc.rs
+index 6938bb7..9757136 100644
+--- a/crates/gh0st-core/src/esc.rs
++++ b/crates/gh0st-core/src/esc.rs
+@@ -1,12 +1,12 @@
+ //! Holding Esc closes the app in front, as in stock
+-//! (`cp0_esc_exit_policy.hpp`): SIGTERM to its group at 3 s, SIGKILL 3 s
++//! (`cp0_esc_exit_policy.hpp`; doodad halves the hold): SIGTERM to its group at 1.5 s, SIGKILL 3 s
+ //! later. It is the one way to close an app, ours or stock. Pure timing,
+ //! so the event loop arms one timer for `next_at`, and nothing wakes while
+ //! Esc is up.
+ 
+ /// Held past a tap: the strip shows, its line already part filled.
+ pub const SHOW_MS: u64 = 500;
+-pub const TERMINATE_MS: u64 = 3000;
++pub const TERMINATE_MS: u64 = 1500;
+ pub const KILL_GRACE_MS: u64 = 3000;
+ /// How long the strip stays after an app says Esc reached its first page.
+ pub const HINT_MS: u64 = 2000;
+@@ -136,19 +136,19 @@ mod tests {
+         assert_eq!(e.phase(1000), Phase::Hidden, "a tap shows nothing");
+         assert_eq!(e.next_at(), Some(1000 + SHOW_MS));
+         e.update(1500, true);
+-        assert_eq!(e.phase(1500), Phase::Holding(166));
++        assert_eq!(e.phase(1500), Phase::Holding(333));
+         assert_eq!(e.next_at(), Some(1500 + FRAME_MS));
+-        e.update(3980, true);
+-        assert_eq!(e.next_at(), Some(4000), "the last frame is the signal");
+-        assert!(e.update(4000, true).terminate);
+-        assert_eq!(e.phase(4000), Phase::Closing);
+-        assert!(!e.update(6999, false).kill);
+-        assert_eq!(e.phase(6999), Phase::Closing, "it says so till the kill");
++        e.update(2480, true);
++        assert_eq!(e.next_at(), Some(2500), "the last frame is the signal");
++        assert!(e.update(2500, true).terminate);
++        assert_eq!(e.phase(2500), Phase::Closing);
++        assert!(!e.update(5499, false).kill);
++        assert_eq!(e.phase(5499), Phase::Closing, "it says so till the kill");
+         assert!(
+-            e.update(7000, false).kill,
++            e.update(5500, false).kill,
+             "the grace runs even after release"
+         );
+-        assert_eq!(e.phase(7000), Phase::Killing);
++        assert_eq!(e.phase(5500), Phase::Killing);
+         assert_eq!(e.next_at(), None);
+     }
+ 
+@@ -156,14 +156,14 @@ mod tests {
+     fn letting_go_early_hides_the_strip_and_starts_over() {
+         let mut e = EscHold::default();
+         e.update(0, true);
+-        e.update(1600, true);
+-        e.update(1700, false);
+-        assert_eq!(e.phase(1700), Phase::Hidden);
++        e.update(800, true);
++        e.update(900, false);
++        assert_eq!(e.phase(900), Phase::Hidden);
+         assert_eq!(e.next_at(), None, "no deadline after a release");
+-        e.update(1800, true);
++        e.update(1000, true);
+         assert!(
+-            !e.update(4500, true).terminate,
+-            "the clock restarted at 1800"
++            !e.update(2400, true).terminate,
++            "the clock restarted at 1000"
+         );
+     }
+ 
+@@ -173,15 +173,15 @@ mod tests {
+         let mut now = 0;
+         let mut frames = 0;
+         e.update(now, true);
+-        // Let go at 2 s, between two frames.
++        // Let go at 1 s, between two frames.
+         while let Some(t) = e.next_at() {
+-            now = t.min(2010).max(now);
+-            e.update(now, now < 2010);
++            now = t.min(1010).max(now);
++            e.update(now, now < 1010);
+             frames += 1;
+             assert!(frames < 100, "runs away");
+         }
+-        assert_eq!(now, 2010, "the release is the last wake");
+-        assert!(frames <= 1 + (2010 - SHOW_MS) / FRAME_MS + 1, "{frames}");
++        assert_eq!(now, 1010, "the release is the last wake");
++        assert!(frames <= 1 + (1010 - SHOW_MS) / FRAME_MS + 1, "{frames}");
+     }
+ 
+     #[test]
+@@ -190,7 +190,7 @@ mod tests {
+         e.update(0, true);
+         e.hint(10);
+         e.update(10, true);
+-        assert_eq!(e.phase(10), Phase::Holding(3), "shown at once");
++        assert_eq!(e.phase(10), Phase::Holding(6), "shown at once");
+         assert_eq!(e.next_at(), Some(10 + FRAME_MS));
+         e.update(80, false);
+         assert_eq!(e.phase(80), Phase::Holding(0), "a tap: it stays");
+@@ -215,13 +215,13 @@ mod tests {
+     fn after_the_kill_a_new_press_starts_a_new_hold() {
+         let mut e = EscHold::default();
+         e.update(0, true);
+-        e.update(3000, true);
+-        assert!(e.update(6000, true).kill);
+-        assert_eq!(e.phase(6000), Phase::Killing, "still held");
+-        e.update(6100, false);
+-        assert_eq!(e.phase(6100), Phase::Killing, "until the app goes");
+-        e.update(7000, true);
+-        assert_eq!(e.phase(7000), Phase::Hidden);
+-        assert!(e.update(10_000, true).terminate, "a new hold works");
++        e.update(1500, true);
++        assert!(e.update(4500, true).kill);
++        assert_eq!(e.phase(4500), Phase::Killing, "still held");
++        e.update(4600, false);
++        assert_eq!(e.phase(4600), Phase::Killing, "until the app goes");
++        e.update(5000, true);
++        assert_eq!(e.phase(5000), Phase::Hidden);
++        assert!(e.update(6500, true).terminate, "a new hold works");
+     }
+ }
+diff --git a/crates/gh0st-core/src/sound.rs b/crates/gh0st-core/src/sound.rs
+index 93ec466..633eafa 100644
+--- a/crates/gh0st-core/src/sound.rs
++++ b/crates/gh0st-core/src/sound.rs
+@@ -6,6 +6,11 @@
+ 
+ /// Samples a second. PipeWire's own rate on the device, so nothing resamples.
+ pub const RATE: u32 = 48_000;
++/// Made by the boot splash once it played the chime, so the shell's first
++/// lock doesn't play it again.
++pub const CHIMED: &str = "/run/gh0st-chimed";
++/// The chime's accent, the second note, this far in.
++pub const BOOT_ACCENT_MS: u32 = chime::ACCENT_MS;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ #[non_exhaustive]
+@@ -28,7 +33,7 @@ pub enum Sound {
+     Notice,
+     /// The battery is low.
+     Warn,
+-    /// The first lock screen after power on.
++    /// doodad starting: two notes that almost say its name (`chime`).
+     Boot,
+     /// A photo taken: two clicks, as a shutter's blades.
+     Shutter,
+@@ -87,8 +92,6 @@ impl Sound {
+     /// The sound as signed 16-bit mono samples at [`RATE`].
+     pub fn render(self) -> Vec<i16> {
+         // Notes of A major, so any two sounds that overlap agree.
+-        const A4: f32 = 440.0;
+-        const E5: f32 = 659.3;
+         const A5: f32 = 880.0;
+         const CS6: f32 = 1108.7;
+         const E6: f32 = 1318.5;
+@@ -154,15 +157,7 @@ impl Sound {
+                 ],
+                 0.26,
+             ),
+-            Sound::Boot => (
+-                &[
+-                    Note::new(0, A4, 500, 160.0, Voice::Bell),
+-                    Note::new(90, E5, 500, 160.0, Voice::Bell),
+-                    Note::new(180, A5, 500, 160.0, Voice::Bell),
+-                    Note::new(270, CS6, 700, 240.0, Voice::Bell),
+-                ],
+-                0.24,
+-            ),
++            Sound::Boot => return chime::render(),
+             Sound::Shutter => (
+                 &[
+                     Note::new(0, 3000.0, 20, 4.0, Voice::Noise),
+@@ -184,6 +179,142 @@ impl Sound {
+     }
+ }
+ 
++/// doodad's boot chime: "doo-dad", almost. Two notes a fourth apart, E5
++/// then A5 (the A major every other sound is in). Each is a soft pulse wave
++/// whose harmonics a vowel's formants shape, "oo" then "a", so it reads as
++/// a voice without being one; each opens with a flick of pitch and a
++/// formant glide from where a "d" starts. A small chip bell rings over the
++/// second. Every number that shapes it is here.
++mod chime {
++    use super::{RATE, ms};
++    use std::f32::consts::{PI, TAU};
++
++    /// The loudest sample, of full scale: as loud as the other chimes.
++    const PEAK: f32 = 0.22;
++    /// The pulse's duty: 0.5 is hollow and square, lower is brighter and
++    /// more like an old computer. Mixed with a sine so it stays warm.
++    const DUTY: f32 = 0.3;
++    const SINE: f32 = 0.5;
++    /// No harmonic above this: past it a small speaker only hisses.
++    const TOP_HZ: f32 = 5000.0;
++    /// The "d": pitch starts this much sharp and falls back in `FLICK_MS`.
++    const FLICK: f32 = 0.06;
++    const FLICK_MS: f32 = 12.0;
++    /// The formants glide from the "d" to the vowel in about this long.
++    const GLIDE_MS: f32 = 35.0;
++    /// A little life on the long note, after it settles.
++    const VIBRATO_HZ: f32 = 5.5;
++    const VIBRATO: f32 = 0.004;
++    const VIBRATO_FROM_MS: f32 = 150.0;
++
++    /// Formant centres, widths (Hz) and levels: where a "d" starts, and the
++    /// two vowels.
++    const D: [f32; 3] = [260.0, 1750.0, 2650.0];
++    const OO: [f32; 3] = [330.0, 900.0, 2300.0];
++    const A: [f32; 3] = [760.0, 1700.0, 2500.0];
++    const WIDTH: [f32; 3] = [90.0, 130.0, 200.0];
++    const LEVEL: [f32; 3] = [1.0, 0.55, 0.18];
++
++    struct Syllable {
++        at_ms: u32,
++        len_ms: u32,
++        hz: f32,
++        vowel: [f32; 3],
++        /// Milliseconds for the level to fall to 1/e.
++        decay_ms: f32,
++        level: f32,
++    }
++
++    const SYLLABLES: [Syllable; 2] = [
++        Syllable {
++            at_ms: 0,
++            len_ms: 150,
++            hz: 659.3,
++            vowel: OO,
++            decay_ms: 110.0,
++            level: 0.8,
++        },
++        Syllable {
++            at_ms: ACCENT_MS,
++            len_ms: 650,
++            hz: 880.0,
++            vowel: A,
++            decay_ms: 230.0,
++            level: 1.0,
++        },
++    ];
++    /// The second note's start: the splash lights the mark's screen on it.
++    pub const ACCENT_MS: u32 = 165;
++
++    /// The bell over the second note: its pitch, when, how loud and long.
++    const BELL: [(f32, u32, f32, f32); 2] =
++        [(1760.0, 205, 0.16, 260.0), (2637.0, 235, 0.08, 200.0)];
++
++    /// How much a harmonic at `hz` passes the formants `f`.
++    fn shape(hz: f32, f: [f32; 3]) -> f32 {
++        (0..3)
++            .map(|i| LEVEL[i] / (1.0 + ((hz - f[i]) / WIDTH[i]).powi(2)))
++            .sum()
++    }
++
++    /// Level over a note: a 4 ms rise, an exponential fall, and the last
++    /// 25 ms faded so it ends at rest.
++    fn envelope(i: usize, count: usize, decay_ms: f32) -> f32 {
++        let rise = (i as f32 / ms(4) as f32).min(1.0);
++        let fall = ((count - i) as f32 / ms(25) as f32).min(1.0);
++        let t = i as f32 * 1000.0 / RATE as f32;
++        rise * fall * (-t / decay_ms).exp()
++    }
++
++    pub fn render() -> Vec<i16> {
++        let len = SYLLABLES
++            .iter()
++            .map(|s| ms(s.at_ms) + ms(s.len_ms))
++            .max()
++            .unwrap_or(0);
++        let mut out = vec![0f32; len];
++        for s in &SYLLABLES {
++            let start = ms(s.at_ms);
++            let count = ms(s.len_ms);
++            let harmonics = (TOP_HZ / s.hz) as usize;
++            let mut phase = 0f32;
++            for i in 0..count {
++                let t = i as f32 * 1000.0 / RATE as f32;
++                let wobble = if t > VIBRATO_FROM_MS {
++                    VIBRATO * (TAU * VIBRATO_HZ * t / 1000.0).sin()
++                } else {
++                    0.0
++                };
++                let hz = s.hz * (1.0 + FLICK * (-t / FLICK_MS).exp() + wobble);
++                phase = (phase + TAU * hz / RATE as f32) % TAU;
++                let k = (-t / GLIDE_MS).exp();
++                let f = [0, 1, 2].map(|j| s.vowel[j] + (D[j] - s.vowel[j]) * k);
++                let mut v = SINE * phase.sin() * shape(hz, f);
++                for h in 1..=harmonics {
++                    let pulse = (PI * h as f32 * DUTY).sin().abs() / h as f32;
++                    v += pulse * shape(hz * h as f32, f) * (h as f32 * phase).sin();
++                }
++                out[start + i] += s.level * v * envelope(i, count, s.decay_ms);
++            }
++        }
++        for (hz, at, level, decay) in BELL {
++            let start = ms(at);
++            let count = len.saturating_sub(start);
++            for i in 0..count {
++                let t = i as f32 / RATE as f32;
++                let w = TAU * hz * t;
++                let v = w.sin() + 0.3 * (2.76 * w).sin() * (-t * 40.0).exp();
++                out[start + i] += level * v * envelope(i, count, decay);
++            }
++        }
++        let loudest = out.iter().fold(0f32, |m, v| m.max(v.abs()));
++        let gain = if loudest > 0.0 { PEAK / loudest } else { 0.0 };
++        out.iter()
++            .map(|v| (v * gain * i16::MAX as f32) as i16)
++            .collect()
++    }
++}
++
+ #[derive(Clone, Copy)]
+ enum Voice {
+     /// A sine with a touch of its octave: a soft tick or blip.
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index de81e8d..9f0b431 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -664,6 +664,17 @@ fn boot(t: &Theme, phase: Option<u8>) -> Canvas {
+     c
+ }
+ 
++/// The boot splash with the mark's screen `since` ms after it lit.
++fn boot_lit(t: &Theme, since: u64) -> Canvas {
++    let mut b = gh0st_shell::splash::theme();
++    b.m = t.m;
++    let mut c = Canvas::new(t.m.width, t.m.height);
++    gh0st_shell::splash::draw(&mut c, &b, Some(96));
++    let screen = gh0st_shell::splash::screen(&c, &b);
++    gh0st_shell::splash::light(&mut c, &b, screen, Some(since));
++    c
++}
++
+ fn scenes(palette: theme::Palette, stock: Option<&Path>, all: bool) -> Vec<(&'static str, Canvas)> {
+     {
+         // At `GH0ST_SIZE`, so another screen's layout can be seen and linted.
+@@ -684,6 +695,9 @@ fn scenes(palette: theme::Palette, stock: Option<&Path>, all: bool) -> Vec<(&'st
+             ("switcher", switcher_scene(&t, stock, 2, 1)),
+             ("boot", boot(&t, Some(96))),
+             ("boot-rest", boot(&t, None)),
++            ("boot-lit", boot_lit(&t, 0)),
++            ("boot-glow", boot_lit(&t, 250)),
++            ("boot-cursor", boot_lit(&t, 1100)),
+             ("lock", lock(&t, None, true, None)),
+             ("lock-unlocking", unlocking(&t, stock)),
+             (
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index cd3c46f..2fe117f 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -909,7 +909,11 @@ impl Shell {
+         }
+         // Its paused apps went with it; their null sinks did not.
+         audio(s.audio_exe.as_deref(), "clear", None);
+-        if on_device && sounds::first_since_boot() {
++        // The boot splash plays it when it can, as the sound card comes up.
++        if on_device
++            && sounds::first_since_boot()
++            && !std::path::Path::new(gh0st_core::sound::CHIMED).exists()
++        {
+             s.sound(Sound::Boot);
+         }
+         // doodad fails closed: with its service installed the field asks the
+diff --git a/crates/gh0st-shell/src/splash.rs b/crates/gh0st-shell/src/splash.rs
+index 49f64c1..a7a22fa 100644
+--- a/crates/gh0st-shell/src/splash.rs
++++ b/crates/gh0st-shell/src/splash.rs
+@@ -1,6 +1,9 @@
+ //! doodad's mark on black, its name under it, and one quiet line: the boot
+ //! splash (`gh0st boot`, and the firmware's copy of its first frame) and the
+ //! bye screens share it, so the device starts and stops in one place.
++//!
++//! On boot the mark's own little screen wakes: dark at first, it lights up
++//! with the chime and fades into a blinking cursor ([`light`]).
+ 
+ use gh0st_ui::Canvas;
+ use gh0st_ui::font::Font;
+@@ -30,6 +33,16 @@ const BAR_GAP: i32 = 12;
+ const BAR_W: i32 = 72;
+ /// The moving part of the line.
+ const SEG_W: i32 = 18;
++/// Where the mark's screen is, as a fraction of the icon's box: the centre
++/// of the inner rect in `assets/icons/doodad.svg` (12, 15 of 24).
++const SCREEN_AT: (f32, f32) = (12.0 / 24.0, 15.0 / 24.0);
++/// The screen lights up full and fades to dark over this long.
++pub const GLOW_MS: u64 = 700;
++/// The cursor's blink: on this long, then off as long.
++pub const BLINK_MS: u64 = 530;
++/// The cursor's width, and its gap from the screen's left edge.
++const CURSOR_W: i32 = 2;
++const CURSOR_IN: i32 = 2;
+ 
+ /// The boot's colours whatever the palette: the firmware draws the first
+ /// frame before any config is read, so it can't follow one.
+@@ -42,17 +55,93 @@ pub fn theme() -> Theme {
+     Theme::new(p)
+ }
+ 
++/// The mark's box top, on a screen `h` tall with `below` px under it, and
++/// the y of the first row under the gap.
++fn mark_place(h: i32, below: i32) -> (i32, i32) {
++    let s = IconSize::Splash as i32;
++    let (top, bottom) = icon::icon(LOGO, IconSize::Splash).map_or((0, s - 1), |m| m.ink_rows());
++    let ink = bottom - top + 1;
++    let y = (h - (ink + MARK_GAP + below)) / 2 - top;
++    (y, y + bottom + 1 + MARK_GAP)
++}
++
+ /// Clears the screen and draws the mark centred with `below` px under it.
+ /// Returns the y of the first row under the gap.
+ fn mark(c: &mut Canvas, t: &Theme, below: i32) -> i32 {
+     let s = IconSize::Splash as i32;
+-    let (top, bottom) = icon::icon(LOGO, IconSize::Splash).map_or((0, s - 1), |m| m.ink_rows());
+-    let ink = bottom - top + 1;
+-    let y = (c.height() - (ink + MARK_GAP + below)) / 2 - top;
++    let (y, under) = mark_place(c.height(), below);
+     let all = c.bounds();
+     c.fill(all, t.c.bg);
+     icon::draw(c, LOGO, IconSize::Splash, (c.width() - s) / 2, y, t.c.fg);
+-    y + bottom + 1 + MARK_GAP
++    under
++}
++
++/// What the boot splash leaves under the mark: the name and the line.
++fn boot_below(t: &Theme) -> i32 {
++    big(t).cap() + BAR_GAP + 1
++}
++
++/// The inside of the mark's little screen on the boot splash, a pixel in
++/// from its frame. Found in the baked icon, so a redrawn mark keeps it.
++pub fn screen(c: &Canvas, t: &Theme) -> Rect {
++    let none = Rect::new(0, 0, 0, 0);
++    let Some(m) = icon::icon(LOGO, IconSize::Splash) else {
++        return none;
++    };
++    let s = m.size;
++    let (cx, cy) = (
++        (s as f32 * SCREEN_AT.0) as i32,
++        (s as f32 * SCREEN_AT.1) as i32,
++    );
++    if m.alpha(cx, cy) > 0 {
++        return none;
++    }
++    let clear = |x: i32, y: i32| m.alpha(x, y) == 0;
++    let (mut l, mut r, mut u, mut d) = (cx, cx, cy, cy);
++    while l > 0 && clear(l - 1, cy) {
++        l -= 1;
++    }
++    while r < s - 1 && clear(r + 1, cy) {
++        r += 1;
++    }
++    while u > 0 && clear(cx, u - 1) {
++        u -= 1;
++    }
++    while d < s - 1 && clear(cx, d + 1) {
++        d += 1;
++    }
++    let (y, _) = mark_place(c.height(), boot_below(t));
++    let x = (c.width() - s) / 2;
++    Rect::new(x + l + 1, y + u + 1, r - l - 1, d - u - 1)
++}
++
++/// How the mark's screen looks `since` ms after it lit, None while dark:
++/// the glow's level (0 to 255) and whether the cursor shows.
++pub fn screen_state(since: Option<u64>) -> (u8, bool) {
++    let Some(ms) = since else {
++        return (0, false);
++    };
++    let glow = if ms < GLOW_MS {
++        let k = 1.0 - ms as f32 / GLOW_MS as f32;
++        (k * k * 255.0) as u8
++    } else {
++        0
++    };
++    (glow, (ms / BLINK_MS).is_multiple_of(2))
++}
++
++/// Draws the mark's screen `since` ms after it lit (None: dark): a glow
++/// that fades, over a cursor that blinks, as a little computer waking.
++pub fn light(c: &mut Canvas, t: &Theme, screen: Rect, since: Option<u64>) {
++    let (glow, cursor) = screen_state(since);
++    c.fill(screen, gh0st_ui::color::blend(t.c.bg, t.c.fg, glow));
++    if cursor {
++        let h = screen.h - 2 * CURSOR_IN;
++        c.fill(
++            Rect::new(screen.x + CURSOR_IN, screen.y + CURSOR_IN, CURSOR_W, h),
++            t.c.fg,
++        );
++    }
+ }
+ 
+ /// One centred line of mono text with its top at `y`. Returns the next
+@@ -69,7 +158,7 @@ fn line(c: &mut Canvas, t: &Theme, f: Font, y: i32, s: &str, ink: gh0st_ui::Colo
+ /// between frames.
+ pub fn draw(c: &mut Canvas, t: &Theme, phase: Option<u8>) -> Rect {
+     let f = big(t);
+-    let y = mark(c, t, f.cap() + BAR_GAP + 1);
++    let y = mark(c, t, boot_below(t));
+     line(c, t, f, y, NAME, t.c.fg);
+     let bar = Rect::new((t.m.width - BAR_W) / 2, y + f.cap() + BAR_GAP, BAR_W, 1);
+     progress(c, t, bar, phase);
+@@ -139,6 +228,43 @@ mod tests {
+         assert_eq!(lit(&c).last(), Some(&(bar.right() - 1)));
+     }
+ 
++    #[test]
++    fn the_screen_is_the_marks_hollow_and_lights_alone() {
++        let t = theme();
++        let mut a = Canvas::new(t.m.width, t.m.height);
++        draw(&mut a, &t, Some(0));
++        let s = screen(&a, &t);
++        assert!(s.w >= 8 && s.h >= 5, "{s:?}");
++        for y in s.y - 1..s.bottom() + 1 {
++            for x in s.x - 1..s.right() + 1 {
++                assert_eq!(a.get(x, y), t.c.bg, "{x},{y} is dark in the first frame");
++            }
++        }
++        let mut b = Canvas::new(t.m.width, t.m.height);
++        draw(&mut b, &t, Some(0));
++        light(&mut b, &t, s, Some(0));
++        for y in 0..t.m.height {
++            for x in 0..t.m.width {
++                if a.get(x, y) != b.get(x, y) {
++                    assert!(s.contains(x, y), "{x},{y} changed outside the screen");
++                }
++            }
++        }
++        assert_eq!(b.get(s.right() - 1, s.y), t.c.fg, "lit full at first");
++    }
++
++    #[test]
++    fn the_glow_fades_and_the_cursor_blinks() {
++        assert_eq!(screen_state(None), (0, false));
++        assert_eq!(screen_state(Some(0)), (255, true));
++        assert_eq!(
++            screen_state(Some(GLOW_MS)),
++            (0, (GLOW_MS / BLINK_MS).is_multiple_of(2))
++        );
++        assert!(!screen_state(Some(BLINK_MS)).1);
++        assert_eq!(screen_state(Some(2 * BLINK_MS)), (0, true));
++    }
++
+     #[test]
+     fn the_boot_is_black_and_white() {
+         let t = theme();
+diff --git a/crates/gh0st-ui/examples/design.rs b/crates/gh0st-ui/examples/design.rs
+index eeeadcc..e867369 100644
+--- a/crates/gh0st-ui/examples/design.rs
++++ b/crates/gh0st-ui/examples/design.rs
+@@ -1536,7 +1536,7 @@ fn main() {
+         ),
+         (
+             "27-esc-hold",
+-            "Esc held: the line fills to 3 s, then the app closes",
++            "Esc held: the line fills to 1.5 s, then the app closes",
+             esc_hold,
+             true,
+         ),
+diff --git a/crates/gh0st-ui/src/icon.rs b/crates/gh0st-ui/src/icon.rs
+index a45708c..8b43fec 100644
+--- a/crates/gh0st-ui/src/icon.rs
++++ b/crates/gh0st-ui/src/icon.rs
+@@ -43,6 +43,14 @@ impl Mask {
+         c.mask8(x, y, self.size, self.size, self.data, color);
+     }
+ 
++    /// The coverage at `x`, `y` of the icon's box, 0 outside it.
++    pub fn alpha(&self, x: i32, y: i32) -> u8 {
++        if x < 0 || y < 0 || x >= self.size || y >= self.size {
++            return 0;
++        }
++        self.data[(y * self.size + x) as usize]
++    }
++
+     /// The first and one past the last row with ink, for centring by what
+     /// shows rather than by the box.
+     pub fn ink_rows(&self) -> (i32, i32) {
+diff --git a/crates/gh0st/src/boot.rs b/crates/gh0st/src/boot.rs
+index 2abf34a..ad2cd24 100644
+--- a/crates/gh0st/src/boot.rs
++++ b/crates/gh0st/src/boot.rs
+@@ -1,7 +1,8 @@
+ //! `gh0st boot`: the boot splash, run by `fb_load.service` as root. It waits
+ //! for the panel, turns it on with the mark already in the buffer, and moves
+ //! a bar under the mark until setup or the shell opens the panel
+-//! (docs/panel-driver.md, Boot).
++//! (docs/panel-driver.md, Boot). Once the sound card is up it plays doodad's
++//! chime, and the mark's little screen lights up with it.
+ 
+ // Off Linux only `--sim` runs.
+ #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+@@ -109,19 +110,29 @@ fn first_frame<P: Panel>(
+     Some(bar)
+ }
+ 
+-/// Moves the bar until `wait` reports a signal or an open, a drawer holds
+-/// the panel at a frame, or the run is over.
++/// The mark's screen and when it lit (`rt::now_ms`), None while dark.
++struct Screen<'a> {
++    rect: Rect,
++    lit: &'a dyn Fn() -> Option<u64>,
++}
++
++/// Moves the bar, and wakes the mark's screen once it lit, until `wait`
++/// reports a signal or an open, a drawer holds the panel at a frame, or the
++/// run is over. The screen is sent only when it changes.
++#[allow(clippy::too_many_arguments)]
+ fn animate<P: Panel>(
+     p: &mut P,
+     c: &mut Canvas,
+     t: &Theme,
+     bar: Rect,
++    screen: &Screen,
+     start: u64,
+     timing: Timing,
+     mut wait: impl FnMut(u64) -> Wake,
+ ) -> Stop {
+     let end = start + timing.run;
+     let mut next = start + timing.frame;
++    let mut shown = splash::screen_state(None);
+     loop {
+         match wait(next.min(end)) {
+             Wake::Signal => return Stop::Signal,
+@@ -139,6 +150,12 @@ fn animate<P: Panel>(
+         let ph = (!last).then(|| phase(now - start, timing.sweep));
+         splash::progress(c, t, bar, ph);
+         p.flush(c, bar);
++        let since = (screen.lit)().filter(|&at| now >= at).map(|at| now - at);
++        if splash::screen_state(since) != shown {
++            shown = splash::screen_state(since);
++            splash::light(c, t, screen.rect, since);
++            p.flush(c, screen.rect);
++        }
+         p.present();
+         p.share();
+         if last {
+@@ -183,9 +200,108 @@ fn sim(dir: &Path) -> i32 {
+     }
+     splash::progress(&mut c, &t, bar, None);
+     frames.flush(&c, bar);
++    // Then the mark's screen waking, as it does with the chime.
++    let screen = splash::screen(&c, &t);
++    let mut ms = 0;
++    while ms <= splash::GLOW_MS + 2 * splash::BLINK_MS {
++        splash::light(&mut c, &t, screen, Some(ms));
++        frames.flush(&c, screen);
++        ms += TIMING.frame;
++    }
+     0
+ }
+ 
++/// doodad's chime at boot, straight to the codec: PipeWire starts seconds
++/// after the sound card, and the splash is up long before either. A thread
++/// waits for the card and plays it; the mark's screen lights on its accent.
++/// It never holds the boot up: no card in time, and the screen lights alone.
++#[cfg(target_os = "linux")]
++mod chime {
++    use gh0st_core::rt;
++    use gh0st_core::sound::{self, Sound};
++    use std::io::Write;
++    use std::path::Path;
++    use std::process::{Command, Stdio};
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    /// The Zero's codec, by its ALSA id (`/proc/asound/<id>`).
++    const CARD: &str = "ES8389Audio";
++    /// The longest the chime waits for the card after the splash shows.
++    /// It comes up about 4 s in; the shell takes the panel about 8 s in.
++    const WAIT_MS: u64 = 7000;
++    /// After the card appears, a moment for its mixer to settle.
++    const SETTLE_MS: u64 = 150;
++    /// Silence ahead of the notes while the amplifier powers up.
++    const LEAD_MS: u32 = 120;
++    /// About how long aplay takes to make the first sound.
++    const START_MS: u64 = 120;
++    /// With sounds off, the screen lights this long after the splash shows.
++    const QUIET_MS: u64 = 600;
++
++    /// Whether the device's user has system sounds on (Settings > Sound).
++    fn sounds_on() -> bool {
++        let found = std::fs::read_dir("/home")
++            .into_iter()
++            .flatten()
++            .flatten()
++            .find_map(|e| {
++                let p = e.path().join(".config/cardputerzero/config.json");
++                p.exists().then_some(p)
++            });
++        found.is_none_or(|p| gh0st_core::config::Config::load(&p).sounds())
++    }
++
++    /// The shell got to its lock first: it plays the chime itself.
++    fn shell_up() -> bool {
++        std::fs::read_dir("/run/user")
++            .into_iter()
++            .flatten()
++            .flatten()
++            .any(|e| e.path().join("gh0st-booted").exists())
++    }
++
++    /// Starts the thread. `lit` gets the time the mark's screen lights.
++    pub fn start(lit: Arc<AtomicU64>, shown_at: u64) {
++        std::thread::spawn(move || {
++            let light = |at: u64| lit.store(at.max(1), Ordering::Relaxed);
++            if !sounds_on() {
++                light(shown_at + QUIET_MS);
++                return;
++            }
++            let mut pcm = vec![0i16; (LEAD_MS * sound::RATE / 1000) as usize];
++            pcm.extend(Sound::Boot.render());
++            let wav = sound::wav(&pcm);
++            let card = Path::new("/proc/asound").join(CARD);
++            while !card.exists() {
++                if rt::now_ms() > shown_at + WAIT_MS || shell_up() {
++                    light(rt::now_ms());
++                    return;
++                }
++                std::thread::sleep(std::time::Duration::from_millis(100));
++            }
++            std::thread::sleep(std::time::Duration::from_millis(SETTLE_MS));
++            let device = format!("plughw:CARD={CARD},DEV=0");
++            let child = Command::new("aplay")
++                .args(["-q", "-D", &device, "-"])
++                .stdin(Stdio::piped())
++                .stdout(Stdio::null())
++                .stderr(Stdio::null())
++                .spawn();
++            let Ok(mut child) = child else {
++                light(rt::now_ms());
++                return;
++            };
++            let _ = std::fs::write(sound::CHIMED, b"");
++            light(rt::now_ms() + START_MS + LEAD_MS as u64 + sound::BOOT_ACCENT_MS as u64);
++            if let Some(mut stdin) = child.stdin.take() {
++                let _ = stdin.write_all(&wav);
++            }
++            let _ = child.wait();
++        });
++    }
++}
++
+ #[cfg(not(target_os = "linux"))]
+ fn run() -> i32 {
+     eprintln!("gh0st boot: the panel needs Linux; try --sim DIR");
+@@ -258,22 +374,41 @@ mod linux {
+         };
+         say_ready();
+         let shown_at = rt::now_ms();
++        let lit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
++        super::chime::start(lit.clone(), shown_at);
++        let lit_at = || match lit.load(std::sync::atomic::Ordering::Relaxed) {
++            0 => None,
++            at => Some(at),
++        };
++        let screen = Screen {
++            rect: splash::screen(&c, &t),
++            lit: &lit_at,
++        };
+         let opened_fd = opened.as_ref().ok().map(|i| i.fd.as_raw_fd());
+-        let stop = animate(&mut fb, &mut c, &t, bar, shown_at, TIMING, |deadline| {
+-            let mut fds = vec![rt::pollfd(sig.fd())];
+-            fds.extend(opened_fd.map(rt::pollfd));
+-            if rt::wait(&mut fds, Some(deadline)).is_err() {
+-                return Wake::Signal;
+-            }
+-            if rt::readable(&fds[0]) {
+-                sig.drain();
+-                return Wake::Signal;
+-            }
+-            if fds.get(1).is_some_and(rt::readable) {
+-                return Wake::Opened;
+-            }
+-            Wake::Tick
+-        });
++        let stop = animate(
++            &mut fb,
++            &mut c,
++            &t,
++            bar,
++            &screen,
++            shown_at,
++            TIMING,
++            |deadline| {
++                let mut fds = vec![rt::pollfd(sig.fd())];
++                fds.extend(opened_fd.map(rt::pollfd));
++                if rt::wait(&mut fds, Some(deadline)).is_err() {
++                    return Wake::Signal;
++                }
++                if rt::readable(&fds[0]) {
++                    sig.drain();
++                    return Wake::Signal;
++                }
++                if fds.get(1).is_some_and(rt::readable) {
++                    return Wake::Opened;
++                }
++                Wake::Tick
++            },
++        );
+         eprintln!(
+             "gh0st boot: panel at {panel_at} ms, shown at {shown_at} ms, {stop:?} at {} ms",
+             rt::now_ms()
+@@ -480,6 +615,49 @@ mod tests {
+         run: 10_000,
+     };
+ 
++    fn never() -> Option<u64> {
++        None
++    }
++
++    /// A mark's screen that never lights.
++    fn dark() -> Screen<'static> {
++        Screen {
++            rect: Rect::new(0, 0, 0, 0),
++            lit: &never,
++        }
++    }
++
++    #[test]
++    fn the_marks_screen_is_sent_only_when_it_changes() {
++        let (t, mut c) = setup();
++        let mut p = Fake::new(None);
++        let bar = first_frame(&mut p, &mut c, &t, || {}).unwrap();
++        let start = rt::now_ms();
++        let lit_at = move || Some(start);
++        let screen = Screen {
++            rect: splash::screen(&c, &t),
++            lit: &lit_at,
++        };
++        // Past the glow, into the cursor's blinks.
++        let timing = Timing {
++            frame: 20,
++            sweep: 200,
++            run: splash::GLOW_MS + 300,
++        };
++        animate(&mut p, &mut c, &t, bar, &screen, start, timing, |d| {
++            while rt::now_ms() < d {}
++            Wake::Tick
++        });
++        let sent = p
++            .events()
++            .iter()
++            .filter(|e| **e == Ev::Bar(screen.rect))
++            .count();
++        assert!(sent >= 2, "it lit and faded: {sent}");
++        let frames = p.events().iter().filter(|e| **e == Ev::Bar(bar)).count();
++        assert!(sent < frames, "not every frame: {sent} of {frames}");
++    }
++
+     fn setup() -> (Theme, Canvas) {
+         let t = splash::theme();
+         let c = Canvas::new(t.m.width, t.m.height);
+@@ -512,7 +690,7 @@ mod tests {
+         let (t, mut c) = setup();
+         let mut p = Fake::new(Some(4));
+         let bar = first_frame(&mut p, &mut c, &t, || {}).unwrap();
+-        let stop = animate(&mut p, &mut c, &t, bar, rt::now_ms(), FAST, |d| {
++        let stop = animate(&mut p, &mut c, &t, bar, &dark(), rt::now_ms(), FAST, |d| {
+             while rt::now_ms() < d {}
+             Wake::Tick
+         });
+@@ -529,7 +707,7 @@ mod tests {
+             let mut p = Fake::new(None);
+             let bar = first_frame(&mut p, &mut c, &t, || {}).unwrap();
+             let mut wake = Some(wake);
+-            let stop = animate(&mut p, &mut c, &t, bar, rt::now_ms(), FAST, |_| {
++            let stop = animate(&mut p, &mut c, &t, bar, &dark(), rt::now_ms(), FAST, |_| {
+                 wake.take().unwrap_or(Wake::Tick)
+             });
+             assert_eq!(stop, want);
+@@ -547,10 +725,19 @@ mod tests {
+             sweep: 50,
+             run: 30,
+         };
+-        let stop = animate(&mut p, &mut c, &t, bar, rt::now_ms(), timing, |d| {
+-            while rt::now_ms() < d {}
+-            Wake::Tick
+-        });
++        let stop = animate(
++            &mut p,
++            &mut c,
++            &t,
++            bar,
++            &dark(),
++            rt::now_ms(),
++            timing,
++            |d| {
++                while rt::now_ms() < d {}
++                Wake::Tick
++            },
++        );
+         assert_eq!(stop, Stop::Time);
+         let mut rest = Canvas::new(t.m.width, t.m.height);
+         splash::draw(&mut rest, &t, None);
+diff --git a/crates/gh0st/tests/bar_sim.rs b/crates/gh0st/tests/bar_sim.rs
+index dc53553..25ffb22 100644
+--- a/crates/gh0st/tests/bar_sim.rs
++++ b/crates/gh0st/tests/bar_sim.rs
+@@ -932,7 +932,7 @@ fn esc_held_over_a_linked_app_fills_the_strip_then_closes_it() {
+         .find_map(|l| l.strip_prefix("rec term "))
+         .expect(&log);
+     let ms: u64 = term.parse().unwrap();
+-    assert!(ms >= 3000, "SIGTERM after {ms} ms of the app's life: {log}");
++    assert!(ms >= 1500, "SIGTERM after {ms} ms of the app's life: {log}");
+     assert!(shell.contains("strip held by the driver"), "{shell}");
+ }
+ 
+@@ -964,7 +964,7 @@ fn the_middle_button_held_closes_any_app_as_esc_held_does() {
+         .lines()
+         .find_map(|l| l.strip_prefix("rec term "))
+         .expect(&log);
+-    assert!(term.parse::<u64>().unwrap() >= 3000, "{log}");
++    assert!(term.parse::<u64>().unwrap() >= 1500, "{log}");
+ 
+     // A stock app hears nothing, and closes the same way. Let go early,
+     // the strip goes and nothing more wakes.
+@@ -976,7 +976,7 @@ fn the_middle_button_held_closes_any_app_as_esc_held_does() {
+         "",
+         &["trap".into(), "wait 20000".into()],
+     );
+-    let keys = "wait 600\nenter\nwait 800\nmdown 100 80\nwait 1500\nmup 100 80\nwait 2000\n\
++    let keys = "wait 600\nenter\nwait 800\nmdown 100 80\nwait 800\nmup 100 80\nwait 2000\n\
+                 mdown 100 80\nwait 3400\nmup 100 80\nwait 300\n";
+     let (log, shell) = s.run_v(keys, "none");
+     assert_eq!(
+@@ -1011,7 +1011,7 @@ fn any_mouse_button_held_closes_a_stock_app_and_a_finger_never_does() {
+     };
+     // The left button: let go early, then held to the end.
+     let keys = "wait 600\nenter\nwait 800\nclick 100 80\nwait 300\n\
+-                press 100 80\nwait 1500\nrelease 100 80\nwait 2000\n\
++                press 100 80\nwait 800\nrelease 100 80\nwait 2000\n\
+                 press 100 80\nwait 3400\nrelease 100 80\nwait 300\n";
+     let (log, shell) = stock("left-stock", keys);
+     assert_eq!(
+@@ -1028,7 +1028,7 @@ fn any_mouse_button_held_closes_a_stock_app_and_a_finger_never_does() {
+ 
+     // The right button, and a mouse pulled out mid-hold.
+     let keys = "wait 600\nenter\nwait 800\nrclick 100 80\nwait 300\n\
+-                press 100 80\nwait 1500\ncancel\nwait 2500\n\
++                press 100 80\nwait 800\ncancel\nwait 2500\n\
+                 rdown 100 80\nwait 3400\nrup 100 80\nwait 300\n";
+     let (_, shell) = stock("right-stock", keys);
+     assert_eq!(
+@@ -1076,7 +1076,7 @@ fn a_linked_apps_first_page_esc_shows_the_strip_and_a_let_go_wakes_nothing() {
+             "wait 20000".into(),
+         ],
+     );
+-    let keys = "wait 600\nenter\nwait 4000\ndown esc\nwait 1500\nup esc\nwait 3000\n";
++    let keys = "wait 600\nenter\nwait 4000\ndown esc\nwait 1000\nup esc\nwait 3000\n";
+     let (_, shell) = s.run_v(keys, "5");
+     assert_eq!(
+         strips(&shell),
+@@ -1093,7 +1093,7 @@ fn a_linked_apps_first_page_esc_shows_the_strip_and_a_let_go_wakes_nothing() {
+     let gone = shell.rfind("strip hidden").unwrap();
+     let frames = shell[held..gone].matches("wake at").count();
+     assert!(
+-        frames <= 1500 / 50 + 2,
++        frames <= 1000 / 50 + 2,
+         "{frames} wakes while held:\n{shell}"
+     );
+     let after = shell[gone..].matches("wake at").count();
+diff --git a/crates/gh0st/tests/lock_sim.rs b/crates/gh0st/tests/lock_sim.rs
+index 12ee6fc..026217a 100644
+--- a/crates/gh0st/tests/lock_sim.rs
++++ b/crates/gh0st/tests/lock_sim.rs
+@@ -256,7 +256,7 @@ fn the_esc_strip_over_an_app_is_held_by_the_driver() {
+     .unwrap();
+     // Alpha up; Esc held 2.5 s shows the strip at 0.5 s and lets go before
+     // the app is told to close.
+-    let keys = "wait 600\nenter\nwait 800\ndown esc\nwait 2500\nup esc\nwait 400\n";
++    let keys = "wait 600\nenter\nwait 800\ndown esc\nwait 1000\nup esc\nwait 400\n";
+     let mut child = Command::new(env!("CARGO_BIN_EXE_gh0st"))
+         .args(["shell", "--sim"])
+         .arg(dir.join("frames"))
+-- 
+2.56.1
+

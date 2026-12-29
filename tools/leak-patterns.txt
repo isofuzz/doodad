@@ -1,0 +1,6 @@
+# Generic leak patterns (public). Your own names and hosts go in your PRIVATE list,
+# never here: see tools/oss-scan.sh for where it's read from.
+# A real macOS home path (example paths use /Users/you)
+/Users/[A-Za-z][A-Za-z0-9._-]+/
+# A tailnet's MagicDNS name gives away the tailnet (use example.ts.net in docs)
+[a-z0-9-]+\.ts\.net

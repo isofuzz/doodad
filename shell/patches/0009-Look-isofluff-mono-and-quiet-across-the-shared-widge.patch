@@ -1,0 +1,2238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:51:58 -0800
+Subject: [PATCH] Look: isofluff, mono and quiet across the shared widgets
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Every face is JetBrains Mono on whole-pixel cells. Corners are square,
+borders 1px, no lift or frost. The bar is text: lowercase title left,
+"87% 14:32" right, net as signal bars, "eth", "hotspot" or "offline",
+and open apps as small mono glyphs with the front one underlined.
+Chips and pills become dim text: "4 mark", "esc cancel · enter ok".
+Selection is reverse video. Dialogs are bordered boxes with a bold
+lowercase title. Toggles, tags, badges, meters and steps are mono.
+Titles, labels and values go lowercase unless they look like names.
+Red stays only on a critical battery and on the lock screen; a wrong
+password in a dialog says so in bold, not red. The caret and the
+slider knob keep the accent.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-app/src/ui.rs       |   10 +-
+ crates/gh0st-shell/src/prompt.rs |    9 +-
+ crates/gh0st-ui/build.rs         |   51 ++
+ crates/gh0st-ui/src/lint.rs      |    8 +-
+ crates/gh0st-ui/src/theme.rs     |   40 +-
+ crates/gh0st-ui/src/widgets.rs   | 1194 ++++++++++++++++--------------
+ 6 files changed, 709 insertions(+), 603 deletions(-)
+
+diff --git a/crates/gh0st-app/src/ui.rs b/crates/gh0st-app/src/ui.rs
+index 57ed990..f7f4815 100644
+--- a/crates/gh0st-app/src/ui.rs
++++ b/crates/gh0st-app/src/ui.rs
+@@ -90,7 +90,7 @@ impl<'a> Ui<'a> {
+     /// A page heading.
+     pub fn heading(&mut self, s: &str) {
+         let t = self.t;
+-        self.line(t.f.title, t.m.head_h, s, t.c.fg);
++        self.line(t.f.title, t.m.head_h, &widgets::label_case(s), t.c.fg);
+     }
+ 
+     /// Body text, wrapped to the width.
+@@ -324,7 +324,13 @@ impl<'a> Ui<'a> {
+             self.t.c.muted,
+         );
+         let text = Rect::new(r.x, top + size + 6, r.w, 20);
+-        widgets::text_centre(self.c, self.t.f.body, text, s, self.t.c.muted);
++        // Mono is wide: a line too long for body text takes the small face.
++        let f = if self.t.f.body.measure(s) <= r.w - 8 {
++            self.t.f.body
++        } else {
++            self.t.f.small
++        };
++        widgets::text_centre(self.c, f, text, s, self.t.c.muted);
+         self.y = r.bottom();
+     }
+ 
+diff --git a/crates/gh0st-shell/src/prompt.rs b/crates/gh0st-shell/src/prompt.rs
+index b4f7bdc..d4359fd 100644
+--- a/crates/gh0st-shell/src/prompt.rs
++++ b/crates/gh0st-shell/src/prompt.rs
+@@ -822,10 +822,13 @@ mod tests {
+                 at: (0, 0),
+             };
+             draw(&mut c, &t, &s, &v);
+-            c.pixels().iter().filter(|&&p| p == t.c.critical).count()
++            c
+         };
+-        assert_eq!(draw(true, false), 0, "a right password never flashes red");
+-        assert!(draw(false, true) > 0, "a wrong one does");
++        let red = |c: &Canvas| c.pixels().iter().filter(|&&p| p == t.c.critical).count();
++        let (checking, wrong) = (draw(true, false), draw(false, true));
++        assert_eq!(red(&checking), 0, "a right password never flashes red");
++        assert_eq!(red(&wrong), 0, "a wrong one says so in words, not red");
++        assert_ne!(checking.pixels(), wrong.pixels());
+     }
+ 
+     #[test]
+diff --git a/crates/gh0st-ui/build.rs b/crates/gh0st-ui/build.rs
+index 1d8e2a1..0b0c4cd 100644
+--- a/crates/gh0st-ui/build.rs
++++ b/crates/gh0st-ui/build.rs
+@@ -175,6 +175,57 @@ const FACES: &[Face] = &[
+         MONO,
+         false,
+     ),
++    // The UI's faces, each on a whole-pixel cell: 8, 9, 10 and 12 px, and
++    // 30 for the lock's digits.
++    face(
++        "MONO_13",
++        "JetBrainsMono.ttf",
++        40.0 / 3.0,
++        400.0,
++        TEXT,
++        false,
++    ),
++    face(
++        "MONO_13_BOLD",
++        "JetBrainsMono.ttf",
++        40.0 / 3.0,
++        700.0,
++        TEXT,
++        false,
++    ),
++    face("MONO_15", "JetBrainsMono.ttf", 15.0, 400.0, TEXT, false),
++    face(
++        "MONO_15_BOLD",
++        "JetBrainsMono.ttf",
++        15.0,
++        700.0,
++        TEXT,
++        false,
++    ),
++    face(
++        "MONO_17_BOLD",
++        "JetBrainsMono.ttf",
++        50.0 / 3.0,
++        700.0,
++        TEXT,
++        false,
++    ),
++    face(
++        "MONO_20_BOLD",
++        "JetBrainsMono.ttf",
++        20.0,
++        700.0,
++        TEXT,
++        false,
++    ),
++    face(
++        "MONO_50_BOLD",
++        "JetBrainsMono.ttf",
++        50.0,
++        700.0,
++        CLOCK,
++        false,
++    ),
+ ];
+ 
+ const fn face(
+diff --git a/crates/gh0st-ui/src/lint.rs b/crates/gh0st-ui/src/lint.rs
+index ecd59cb..aedf0a7 100644
+--- a/crates/gh0st-ui/src/lint.rs
++++ b/crates/gh0st-ui/src/lint.rs
+@@ -9,13 +9,15 @@ use crate::font::Font;
+ use crate::geom::Rect;
+ use std::cell::RefCell;
+ 
+-/// The faces allowed under 15 px (design.md, Type): Mono's figures and the
+-/// chips' words. The
++/// The faces allowed under 15 px (design.md, Type): Mono's figures, the
++/// small text and the chips' words. The
+ /// terminal draws its grid without these widgets.
+ fn small_ok(f: Font) -> bool {
+     [
+         &crate::font::MONO_12,
+         &crate::font::MONO_12_BOLD,
++        &crate::font::MONO_13,
++        &crate::font::MONO_13_BOLD,
+         &crate::font::TERMINUS_12_BOLD,
+     ]
+     .iter()
+@@ -157,7 +159,7 @@ mod tests {
+             "squeezed",
+             t.c.fg,
+         );
+-        widgets::text_in(&mut c, t.f.body, Rect::new(0, 0, 100, 12), "Typing", t.c.fg);
++        widgets::text_in(&mut c, t.f.body, Rect::new(0, 0, 100, 8), "Typing", t.c.fg);
+         widgets::text_in(&mut c, t.f.mono, Rect::new(0, 0, 100, 18), "12 MB", t.c.fg);
+         let found = take();
+         assert_eq!(found.len(), 2, "{found:#?}");
+diff --git a/crates/gh0st-ui/src/theme.rs b/crates/gh0st-ui/src/theme.rs
+index 3178c74..b46f6e9 100644
+--- a/crates/gh0st-ui/src/theme.rs
++++ b/crates/gh0st-ui/src/theme.rs
+@@ -436,7 +436,7 @@ pub struct Lesson {
+ #[derive(Clone, Copy)]
+ #[non_exhaustive]
+ pub struct Fonts {
+-    /// Caption and Label: Terminus, a bitmap face, crisp at this size.
++    /// Caption and Label.
+     pub small: Font,
+     pub small_bold: Font,
+     pub body: Font,
+@@ -445,8 +445,8 @@ pub struct Fonts {
+     pub big: Font,
+     pub mono: Font,
+     pub mono_bold: Font,
+-    /// A chip's word: a smaller bitmap face, so a word of seven letters
+-    /// fits over its key.
++    /// A chip's key and word: a smaller face, so "6 paste" fits over its
++    /// key.
+     pub chip: Font,
+     /// The lock screen's time: digits and a colon only.
+     pub clock: Font,
+@@ -1261,13 +1261,13 @@ pub const CARDPUTER: Metrics = Metrics {
+     margin_v: 5,
+     grid_v: 3,
+     gap: 4,
+-    radius: 4,
+-    radius_large: 6,
+-    radius_small: 2,
+-    badge_r: 5,
+-    lift: 2,
+-    chip_lift: 1,
+-    card_r: 7,
++    radius: 0,
++    radius_large: 0,
++    radius_small: 0,
++    badge_r: 0,
++    lift: 0,
++    chip_lift: 0,
++    card_r: 0,
+     row_icon: 20,
+     cols: 4,
+     rows: 2,
+@@ -1276,7 +1276,7 @@ pub const CARDPUTER: Metrics = Metrics {
+     row_card: 76,
+     row_card_side: 60,
+     row_pitch: 100,
+-    row_card_r: 16,
++    row_card_r: 0,
+     row_label_gap: 6,
+     app_row_h: 40,
+     row_h: 26,
+@@ -1601,17 +1601,19 @@ pub const TERM_TERMINUS: &[TermFace] = &[
+     ),
+ ];
+ 
++/// Every face is JetBrains Mono, on whole-pixel cells: small 8 px, body
++/// 9, title 10, big 12, the figures and the hint words 7.
+ pub const FONTS: Fonts = Fonts {
+-    small: &font::TERMINUS_16,
+-    small_bold: &font::TERMINUS_16_BOLD,
+-    body: &font::SANS_17,
+-    body_bold: &font::SANS_17_BOLD,
+-    title: &font::SANS_19_BOLD,
+-    big: &font::SANS_26_BOLD,
++    small: &font::MONO_13,
++    small_bold: &font::MONO_13_BOLD,
++    body: &font::MONO_15,
++    body_bold: &font::MONO_15_BOLD,
++    title: &font::MONO_17_BOLD,
++    big: &font::MONO_20_BOLD,
+     mono: &font::MONO_12,
+     mono_bold: &font::MONO_12_BOLD,
+-    chip: &font::TERMINUS_12_BOLD,
+-    clock: &font::SANS_50_BOLD,
++    chip: &font::MONO_12,
++    clock: &font::MONO_50_BOLD,
+ };
+ 
+ /// The CardputerZero's page between its bars. A page always keeps at least
+diff --git a/crates/gh0st-ui/src/widgets.rs b/crates/gh0st-ui/src/widgets.rs
+index 4b9a06e..ebc0145 100644
+--- a/crates/gh0st-ui/src/widgets.rs
++++ b/crates/gh0st-ui/src/widgets.rs
+@@ -28,14 +28,10 @@ pub struct Battery {
+     pub charging: bool,
+ }
+ 
+-/// Ten rows tall, so the bolt fits inside without cutting the outline.
+-const BATTERY_W: i32 = 17;
+-const BATTERY_H: i32 = 10;
+-
+-/// The charging bolt, as tall as the room inside the outline. Drawn by
+-/// hand: the smallest baked icon is 12 px.
++/// The charging bolt before the percent. Drawn by hand: the smallest baked
++/// icon is 12 px.
+ const BOLT_W: i32 = 5;
+-const BOLT_H: i32 = BATTERY_H - 2;
++const BOLT_H: i32 = 8;
+ const BOLT: [u8; (BOLT_W * BOLT_H) as usize] = pixel_mask(
+     b"\
+ ..###\
+@@ -177,6 +173,59 @@ pub fn soft(t: &Theme) -> Color {
+     t.c.soft()
+ }
+ 
++/// `s` in lower case when it reads as UI words: "Wi-Fi", "Open with",
++/// "SSH key". Names keep their case: a path, a file, "HomeNet".
++pub fn label_case(s: &str) -> std::borrow::Cow<'_, str> {
++    lower_if_words(s, true)
++}
++
++/// A value in lower case when it is a word, "Off", "Default". Capitals
++/// are a unit or a name there, "128 MB", "RZR-ZERO", and stay.
++fn value_case(s: &str) -> std::borrow::Cow<'_, str> {
++    lower_if_words(s, false)
++}
++
++fn lower_if_words(s: &str, caps: bool) -> std::borrow::Cow<'_, str> {
++    // Capitals next to a number are a unit: "16 MB".
++    let caps = caps && !s.contains(|c: char| c.is_ascii_digit());
++    let plain = !s.contains(['/', '\\', '.', '~', '@', ':', '_', '"', '\u{201c}'])
++        && s.split(|c: char| !c.is_alphabetic()).all(|w| {
++            let rest = w.chars().skip(1);
++            let upper = w.chars().count() > 1 && w.chars().all(char::is_uppercase);
++            rest.clone().all(char::is_lowercase) || caps && upper
++        });
++    if !plain || !s.chars().any(char::is_uppercase) {
++        return std::borrow::Cow::Borrowed(s);
++    }
++    // A capital alone is a name, the side "B" of Files: it stays.
++    let mut out = String::with_capacity(s.len());
++    let mut word = String::new();
++    let flush = |word: &mut String, out: &mut String| {
++        if word.chars().count() == 1 {
++            out.push_str(word);
++        } else {
++            out.push_str(&word.to_lowercase());
++        }
++        word.clear();
++    };
++    for ch in s.chars() {
++        if ch.is_alphabetic() {
++            word.push(ch);
++        } else {
++            flush(&mut word, &mut out);
++            out.push(ch);
++        }
++    }
++    flush(&mut word, &mut out);
++    std::borrow::Cow::Owned(out)
++}
++
++/// Text on a selected row: the row is filled with `fg`, so its ink is `bg`,
++/// and what is muted elsewhere is a grey between them.
++fn on_fill(t: &Theme) -> (Color, Color) {
++    (t.c.bg, mix(t.c.fg, t.c.bg, 150))
++}
++
+ /// The top bar: where you are on the left, the device on the right. When
+ /// the title does not fit, the context goes first, then Bluetooth, then the
+ /// title shortens; the clock and battery always stay.
+@@ -210,6 +259,11 @@ pub fn status_spots(t: &Theme, s: &Status) -> Vec<(Rect, BarSpot)> {
+ 
+ /// False when the title needs Bluetooth's room and `bluetooth` may give it.
+ /// `spots` gets what a pointer can press.
++///
++/// Text first: the title in bold lower case on the left, then plain words
++/// on the right (`87% 14:32`), with a small glyph only where a word can't
++/// say it. Open apps are small mono glyphs, the one in front underlined. A
++/// 1 px rule closes the bar.
+ fn draw_status(
+     c: &mut Canvas,
+     t: &Theme,
+@@ -224,85 +278,84 @@ fn draw_status(
+     };
+     let r = Rect::new(0, 0, t.m.width, t.m.bar_h);
+     c.clear(r, t.c.bg);
++    c.hline(0, r.w, r.bottom() - 1, t.c.border);
+     let inner = Rect::new(t.m.pad, 0, r.w - 2 * t.m.pad, r.h - 1);
++    // A word's width apart, as in a line of mono text.
++    let gap = t.f.small.measure(" ");
++    let glyph_y = inner.y + (inner.h - IconSize::Tiny as i32) / 2;
+ 
+-    let mut x = text_right(c, t.f.small_bold, inner.right(), inner, s.clock, t.c.fg) - 9;
++    let mut x = text_right(c, t.f.small_bold, inner.right(), inner, s.clock, t.c.fg);
++    if !s.clock.is_empty() {
++        x -= gap;
++    }
+     if let Some(b) = s.battery {
+-        x = battery(c, t, x, inner, b) - 9;
++        x = battery(c, t, x, inner, b) - gap;
+     }
+     match s.net {
+         Net::Wifi(level) => {
+             x -= 11;
+-            signal_bars(c, x, inner.y + 3, 9, level, t.c.fg, t.c.border);
+-            x -= 8;
++            signal_bars(c, x, inner.y + 4, 8, level, t.c.fg, t.c.border);
++            x -= gap;
+         }
+         Net::Ethernet => {
+-            x -= 14;
+-            icon::draw(c, "ethernet-port", IconSize::Small, x, inner.y + 1, t.c.fg);
+-            x -= 8;
++            x = text_right(c, t.f.small, x, inner, "eth", t.c.fg) - gap;
+         }
+         Net::None => {
+-            x -= 12;
+-            icon::draw(c, "wifi-off", IconSize::Tiny, x, inner.y + 2, t.c.muted);
+-            x -= 8;
++            x = text_right(c, t.f.small, x, inner, "offline", t.c.muted) - gap;
+         }
+         Net::Hotspot => {
+-            x -= 12;
+-            icon::draw(c, "radio-tower", IconSize::Tiny, x, inner.y + 2, t.c.fg);
+-            x -= 8;
++            x = text_right(c, t.f.small, x, inner, "hotspot", t.c.fg) - gap;
+         }
+     }
+     if s.tools {
+         x -= 12;
+-        icon::draw(
+-            c,
+-            "crosshair",
+-            IconSize::Tiny,
+-            x,
+-            inner.y + 2,
+-            t.c.tone(Tone::Warning),
+-        );
+-        x -= 8;
++        icon::draw(c, "crosshair", IconSize::Tiny, x, glyph_y, t.c.fg);
++        x -= gap;
+     }
+     if s.notices > 0 {
+         let n = Count::new(s.notices);
+         let right = x;
+-        x = text_right(c, t.f.small_bold, x, inner, n.as_str(), t.c.accent) - 13;
+-        icon::draw(c, "bell", IconSize::Tiny, x, inner.y + 2, t.c.accent);
++        x = text_right(c, t.f.small_bold, x, inner, n.as_str(), t.c.fg) - 13;
++        icon::draw(c, "bell", IconSize::Tiny, x, glyph_y, t.c.fg);
+         spot(x, right - x, BarSpot::Notices);
+-        x -= 8;
++        x -= gap;
+     }
+     if bluetooth {
+         x -= 12;
+-        icon::draw(c, "bluetooth", IconSize::Tiny, x, inner.y + 2, t.c.fg);
+-        x -= 7;
+-    }
+-    if let Some((word, tone)) = s.item {
+-        let col = t.c.tone(tone);
+-        let tx = text_right(c, t.f.small_bold, x, inner, word, col);
+-        c.circle((tx - 6) as f32, (inner.h / 2) as f32 + 0.5, 2.5, col);
+-        x = tx - 9 - 8;
++        icon::draw(c, "bluetooth", IconSize::Tiny, x, glyph_y, t.c.muted);
++        x -= gap;
++    }
++    if let Some((word, _)) = s.item {
++        // The app's own word, as a filled square and the word: "■ rec".
++        let word = label_case(word);
++        let tx = text_right(c, t.f.small_bold, x, inner, &word, t.c.fg);
++        let d = 5;
++        c.fill(
++            Rect::new(tx - 4 - d, inner.y + (inner.h - d) / 2, d, d),
++            t.c.fg,
++        );
++        x = tx - 4 - d - gap;
+     }
+     let end = x;
+ 
+     // Rounded down, so slot ink shares rows with the clock's digits.
+     let y = (inner.h - t.m.slot_h) / 2;
+     let step = t.m.slot_w + t.m.slot_gap;
+-    // The mark is the size of the icons in the slots, and accent while home
+-    // is in front.
+     let logo = t.m.slot_icon;
+     let home = s.front == Some(0);
+     let (mark, ink) = if s.icon.is_empty() {
+         (
+             LOGO,
+             if home || s.dock.is_empty() {
+-                t.c.accent
++                t.c.fg
+             } else {
+                 t.c.muted
+             },
+         )
++    } else if s.icon == BACK_ICON {
++        (s.icon, t.c.fg)
+     } else {
+-        (s.icon, t.c.accent)
++        (s.icon, t.c.muted)
+     };
+     icon::draw(
+         c,
+@@ -333,13 +386,11 @@ fn draw_status(
+     let shown = if n <= fit { n } else { fit.saturating_sub(1) };
+     for (i, v) in s.dock.iter().take(shown).enumerate() {
+         let r = Rect::new(sx, y, t.m.slot_w, t.m.slot_h);
+-        slot_visual(c, t, r, v);
++        let front = s.front == Some(i + 1);
++        slot_glyph(c, t, r, v, if front { t.c.fg } else { t.c.muted });
+         spot(sx, t.m.slot_w, BarSpot::Slot(i + 1));
+-        if s.front == Some(i + 1) {
++        if front {
+             front_mark(c, t, r.x, r.w);
+-        } else {
+-            // Behind: the same picture, faded into the bar.
+-            c.fill_alpha(r, t.c.bg, 110);
+         }
+         sx += step;
+     }
+@@ -366,25 +417,27 @@ fn draw_status(
+         }
+         return true;
+     }
++    let title = label_case(s.title);
+     let x = sx + t.m.slot_gap;
+     let room = end - x;
+-    let tw = t.f.small_bold.measure(s.title);
++    let tw = t.f.small_bold.measure(&title);
+     if tw > room && bluetooth {
+         return false;
+     }
+-    let title = Rect::new(x, inner.y, tw.min(room), inner.h);
++    let tr = Rect::new(x, inner.y, tw.min(room), inner.h);
+     if back {
+-        spot(0, title.right().max(lead_end), BarSpot::Slot(0));
++        spot(0, tr.right().max(lead_end), BarSpot::Slot(0));
+     }
+-    let after = text_in(c, t.f.small_bold, title, s.title, t.c.fg);
++    let after = text_in(c, t.f.small_bold, tr, &title, t.c.fg);
+     if !s.context.is_empty() {
+-        let cx = after + 6;
+-        if cx + t.f.small.measure(s.context) <= end {
++        let context = label_case(s.context);
++        let cx = after + gap;
++        if cx + t.f.small.measure(&context) <= end {
+             text_in(
+                 c,
+                 t.f.small,
+                 Rect::new(cx, inner.y, end - cx, inner.h),
+-                s.context,
++                &context,
+                 t.c.muted,
+             );
+         }
+@@ -392,69 +445,60 @@ fn draw_status(
+     true
+ }
+ 
+-/// What is in front: an accent line on the bar's bottom edge, under it.
++/// What is in front: a line in the text's colour on the bar's foot, under
++/// it.
+ fn front_mark(c: &mut Canvas, t: &Theme, x: i32, w: i32) {
+-    c.fill(Rect::new(x, t.m.bar_h - 2, w, 2), t.c.accent);
++    c.fill(Rect::new(x, t.m.bar_h - 2, w, 2), t.c.fg);
+ }
+ 
+-fn slot_visual(c: &mut Canvas, t: &Theme, r: Rect, v: &Visual) {
++/// An app in a bar slot, in one ink: its symbol, its letter, or its own
++/// picture's light parts.
++fn slot_glyph(c: &mut Canvas, t: &Theme, r: Rect, v: &Visual, ink: Color) {
+     let s = t.m.slot_icon;
+     let (x, y) = r.centre(s, s);
+     match v {
+-        Visual::System { icon: name } => {
+-            icon::draw(c, name, IconSize::Tiny, x, y, t.c.accent);
+-        }
+-        Visual::Badge { icon: name, tint } => {
+-            icon::draw(c, name, IconSize::Tiny, x, y, *tint);
++        Visual::System { icon: name } | Visual::Badge { icon: name, .. } => {
++            icon::draw(c, name, IconSize::Tiny, x, y, ink);
+         }
+         Visual::Image(img) => {
+             let (x, y) = r.centre(img.w, img.h);
+-            c.image(x, y, img);
+-        }
+-        Visual::Letter { ch, tint } => {
++            let mask: Vec<u8> = img
++                .px
++                .iter()
++                .zip(&img.alpha)
++                .map(|(&p, &a)| {
++                    let luma = (crate::color::luminance(p).sqrt() * 255.0) as u32;
++                    (luma * a as u32 / 255) as u8
++                })
++                .collect();
++            c.mask8(x, y, img.w, img.h, &mask, ink);
++        }
++        Visual::Letter { ch, .. } => {
+             let mut buf = [0u8; 4];
+-            let up = ch.to_uppercase().next().unwrap_or(*ch);
+-            text_centre(c, t.f.small_bold, r, up.encode_utf8(&mut buf), *tint);
++            let low = ch.to_lowercase().next().unwrap_or(*ch);
++            text_centre(c, t.f.small_bold, r, low.encode_utf8(&mut buf), ink);
+         }
+     }
+ }
+ 
+-/// Battery outline with fill and percentage, right-aligned to `right`.
++fn slot_visual(c: &mut Canvas, t: &Theme, r: Rect, v: &Visual) {
++    slot_glyph(c, t, r, v, t.c.fg);
++}
++
++/// The battery as words, right-aligned to `right`: "87%", a bolt before it
++/// while charging. Only a nearly flat battery takes a colour: `critical`.
+ /// Returns its left edge.
+ fn battery(c: &mut Canvas, t: &Theme, right: i32, r: Rect, b: Battery) -> i32 {
+     let label = Percent::new(b.percent);
+     let low = !b.charging && b.percent <= 5;
+     let ink = if low { t.c.critical } else { t.c.fg };
+-    let x = text_right(c, t.f.small, right, r, label.as_str(), ink) - 4;
+-    let (w, h) = (BATTERY_W, BATTERY_H);
+-    let bx = x - w - 2;
+-    let by = r.y + (r.h - h) / 2;
+-    let fill = if b.charging {
+-        t.c.accent
+-    } else if b.percent <= 5 {
+-        t.c.critical
+-    } else if b.percent <= 20 {
+-        t.c.warning
+-    } else {
+-        t.c.fg
+-    };
+-    c.stroke_round_rect(Rect::new(bx, by, w, h), 1, t.c.muted);
+-    c.fill(Rect::new(bx + w, by + (h - 4) / 2, 2, 4), t.c.muted);
+-    let inner = w - 4;
+-    let level = ((inner * b.percent.min(100) as i32) + 50) / 100;
+-    c.fill(Rect::new(bx + 2, by + 2, level.max(1), h - 4), fill);
++    let x = text_right(c, t.f.small, right, r, label.as_str(), ink);
++    // The bolt's room is kept while not charging, so nothing moves.
++    let (ox, oy) = (x - 2 - BOLT_W, r.y + (r.h - BOLT_H) / 2);
+     if b.charging {
+-        let (ox, oy) = (bx + (w - BOLT_W) / 2, by + 1);
+-        // A background ring parts the bolt from the fill. It stays inside
+-        // the outline.
+-        let room = Rect::new(bx + 1, by + 1, w - 2, h - 2);
+-        for (i, _) in BOLT.iter().enumerate().filter(|(_, a)| **a != 0) {
+-            let (x, y) = (ox + i as i32 % BOLT_W, oy + i as i32 / BOLT_W);
+-            c.fill(Rect::new(x - 1, y - 1, 3, 3).intersect(&room), t.c.bg);
+-        }
+         c.mask8(ox, oy, BOLT_W, BOLT_H, &BOLT, t.c.fg);
+     }
+-    bx
++    ox
+ }
+ 
+ /// "87%" without allocating: the bar redraws every minute.
+@@ -562,14 +606,14 @@ fn hint_rect(t: &Theme) -> Rect {
+ }
+ 
+ /// The bar while a field has focus, when digits type and no chip can run:
+-/// the keys that still work, in pills, with what they do. Enter's pill is
+-/// filled, as a main chip is. `right` goes on the far side while it fits:
+-/// "Fn h help".
++/// the keys that still work and what they do, as a line of dim text,
++/// "esc cancel · enter ok". `right` goes on the far side while it fits:
++/// "fn h help".
+ pub fn hint_bar(c: &mut Canvas, t: &Theme, hints: &[Hint], right: Option<Hint>) {
+     hint_bar_marked(c, t, hints, right, &mut |_, _| {});
+ }
+ 
+-/// [`hint_bar`], telling `mark` where each key it drew landed, pills and
++/// [`hint_bar`], telling `mark` where each key it drew landed, key and
+ /// label, and the key it names: so a pointer press there presses it.
+ pub fn hint_bar_marked(
+     c: &mut Canvas,
+@@ -589,42 +633,43 @@ pub fn hint_bar_marked(
+         x += w + KEY_ROW_GAP;
+     }
+     if let Some(h) = right {
+-        let lw = t.f.small.measure(h.label);
+-        let lx = r.right() - t.m.pad - lw;
+-        let kx = lx - 4 - pills_w(t, h.key);
+-        if kx >= end + 12 {
+-            pills(c, t, kx, y, h.key, Pill::Normal);
+-            text_in(
+-                c,
+-                t.f.small,
+-                Rect::new(lx, y, lw, t.m.pill_h),
+-                h.label,
+-                t.c.muted,
+-            );
+-            mark(Rect::new(kx, y, lx + lw - kx, t.m.pill_h), h.key);
++        let w = key_row_w(t, std::slice::from_ref(&h));
++        let kx = r.right() - t.m.pad - w;
++        if kx >= end + KEY_ROW_GAP {
++            key_row(c, t, kx, y, std::slice::from_ref(&h));
++            mark(Rect::new(kx, y, w, t.m.pill_h), h.key);
+         }
+     }
+ }
+ 
+-/// Key pills with what they do, from `x`, top at `y`: in the hint bar, in a
+-/// card, under a message. Enter's pill is filled. Returns the right edge.
+-/// The space between two keys of a key row.
+-pub const KEY_ROW_GAP: i32 = 12;
++/// The space between two keys of a key row, a dot in its middle.
++pub const KEY_ROW_GAP: i32 = 20;
+ 
++/// Keys with what they do, from `x`, top at `y`, as dim text: in the hint
++/// bar, in a card, under a message. Returns the right edge.
+ pub fn key_row(c: &mut Canvas, t: &Theme, x: i32, y: i32, hints: &[Hint]) -> i32 {
+     let mut x = x;
++    let row = |x: i32, w: i32| Rect::new(x, y, w, t.m.pill_h);
+     for (i, h) in hints.iter().enumerate() {
+         if i > 0 {
++            // "tab then enter unlock" reads on as one: no dot after "then".
++            if hints[i - 1].label != "then" {
++                text_centre(c, t.f.small, row(x, KEY_ROW_GAP), "\u{b7}", t.c.muted);
++            }
+             x += KEY_ROW_GAP;
+         }
+-        let style = if h.key == "Enter" {
+-            Pill::Main
+-        } else {
+-            Pill::Normal
+-        };
+-        x = pills(c, t, x, y, h.key, style) + 4;
+-        let lr = Rect::new(x, y, t.f.small.measure(h.label), t.m.pill_h);
+-        x = text_in(c, t.f.small, lr, h.label, t.c.muted);
++        x = pills(c, t, x, y, h.key, Pill::Normal);
++        let label = label_case(h.label);
++        if !label.is_empty() {
++            x += t.f.small.measure(" ");
++            x = text_in(
++                c,
++                t.f.small,
++                row(x, t.f.small.measure(&label)),
++                &label,
++                t.c.muted,
++            );
++        }
+     }
+     x
+ }
+@@ -633,7 +678,15 @@ pub fn key_row(c: &mut Canvas, t: &Theme, x: i32, y: i32, hints: &[Hint]) -> i32
+ pub fn key_row_w(t: &Theme, hints: &[Hint]) -> i32 {
+     hints
+         .iter()
+-        .map(|h| pills_w(t, h.key) + 4 + t.f.small.measure(h.label))
++        .map(|h| {
++            let label = label_case(h.label);
++            let space = if label.is_empty() {
++                0
++            } else {
++                t.f.small.measure(" ")
++            };
++            pills_w(t, h.key) + space + t.f.small.measure(&label)
++        })
+         .sum::<i32>()
+         + KEY_ROW_GAP * (hints.len() as i32 - 1).max(0)
+ }
+@@ -678,23 +731,32 @@ impl Chip<'_> {
+     }
+ }
+ 
+-/// Icon, gap, word.
+-fn chip_ink_w(t: &Theme, ch: &Chip) -> i32 {
+-    let busy = if ch.look == Look::Busy {
+-        t.f.chip.measure("\u{2026}")
+-    } else {
+-        0
+-    };
++/// What a chip says: its word in lower case, or a word for the icons
++/// every page shares. Empty for another icon, which draws as itself.
++fn chip_word(ch: &Chip) -> String {
+     let word = if ch.word.is_empty() {
+-        0
++        match ch.icon {
++            "menu" => "menu",
++            BACK_ICON => "back",
++            _ => "",
++        }
+     } else {
+-        t.f.chip.measure(ch.word) + busy
++        ch.word
+     };
+-    // A word stands alone; only a chip with none shows its icon.
+-    if ch.word.is_empty() && !ch.icon.is_empty() {
++    let mut w = label_case(word).into_owned();
++    if ch.look == Look::Busy && !w.is_empty() {
++        w.push('\u{2026}');
++    }
++    w
++}
++
++/// The ink a chip's word takes, before any key: a word, or an icon.
++fn chip_ink_w(t: &Theme, ch: &Chip) -> i32 {
++    let word = chip_word(ch);
++    if word.is_empty() && !ch.icon.is_empty() {
+         IconSize::Tiny as i32
+     } else {
+-        word
++        t.f.chip.measure(&word)
+     }
+ }
+ 
+@@ -704,107 +766,120 @@ pub fn chip_w(t: &Theme, ch: &Chip) -> i32 {
+ }
+ 
+ /// Widths for a bar: every chip as wide as its key, less a gap each side,
+-/// so neighbouring pills read apart.
++/// so neighbouring words read apart.
+ pub fn bar_widths(t: &Theme, chips: &[Chip; 5]) -> [i32; 5] {
+     let key = t.m.softkey_x[1] - t.m.softkey_x[0] - 2 * t.m.chip_inset;
+     chips.map(|ch| if ch.is_empty() { 0 } else { key })
+ }
+ 
+-/// Draws the icon in `icon_ink` and the word in `ink`, centred together.
+-fn chip_ink(c: &mut Canvas, t: &Theme, r: Rect, ch: &Chip, ink: Color, icon_ink: Color) {
+-    let busy;
+-    let word = if ch.look == Look::Busy {
+-        busy = format!("{}\u{2026}", ch.word);
+-        busy.as_str()
+-    } else {
+-        ch.word
+-    };
+-    let inner = r;
+-    // Centred, so the padding is even on both sides.
+-    let x = inner.x + (inner.w - chip_ink_w(t, ch)) / 2;
+-    let s = IconSize::Tiny as i32;
+-    // A row lower than centred: Lucide's ink starts a row above the
+-    // capitals and ends on their baseline.
+-    let iy = inner.y + (inner.h - s) / 2 + 1;
+-    if word.is_empty() {
+-        icon::draw(c, ch.icon, IconSize::Tiny, x, iy, icon_ink);
+-        return;
+-    }
+-    let mut lx = x;
+-    if !ch.icon.is_empty() {
+-        icon::draw(c, ch.icon, IconSize::Tiny, x, iy, icon_ink);
+-        lx += s + 3;
+-    }
+-    let tr = Rect::new(lx, inner.y, inner.right() - lx, inner.h);
+-    text_in(c, t.f.chip, tr, word, ink);
++/// One chip: its key and word as dim text, "5 copy", centred on `cx` over
++/// its key. The key goes when the two don't fit `w`. The main action and
++/// a danger read in the text's colour; a pressed key and an armed danger
++/// in reverse; a hold fills in reverse as it goes.
++pub fn chip(c: &mut Canvas, t: &Theme, cx: i32, top: i32, ch: &Chip, w: i32) {
++    chip_on(c, t, cx, top, ch, w, false, "");
+ }
+ 
+-/// One chip: its word over a short bar, centred on `cx` over its key, no
+-/// fill behind. The bar says what the word is: muted for most, the text
+-/// colour for the main action, red for danger. Pressed, the bar turns
+-/// accent and nothing moves. `w` is the room it may take.
+-pub fn chip(c: &mut Canvas, t: &Theme, cx: i32, top: i32, ch: &Chip, w: i32) {
+-    chip_on(c, t, cx, top, ch, w, false);
+-}
+-
+-/// A chip; with `shadow`, its word, icon and bar cast a 1 px shadow, so it
+-/// reads straight on a picture with nothing behind it.
+-fn chip_on(c: &mut Canvas, t: &Theme, cx: i32, top: i32, ch: &Chip, w: i32, shadow: bool) {
+-    // A chip with a word shows the word alone: only a chip with no word
+-    // shows its icon.
+-    let bare;
+-    let ch = if !ch.icon.is_empty() && !ch.word.is_empty() {
+-        bare = Chip { icon: "", ..*ch };
+-        &bare
++/// A chip; with `shadow`, its text casts a 1 px shadow, so it reads
++/// straight on a picture with nothing behind it. `key` names its key
++/// before the word.
++#[allow(clippy::too_many_arguments)]
++fn chip_on(
++    c: &mut Canvas,
++    t: &Theme,
++    cx: i32,
++    top: i32,
++    ch: &Chip,
++    w: i32,
++    shadow: bool,
++    key: &str,
++) {
++    let k = &t.c;
++    let f = t.f.chip;
++    let word = chip_word(ch);
++    let icon_only = word.is_empty();
++    // Half a cell: the key and its word read as one.
++    let space = f.measure(" ") / 2 + 1;
++    let ink_w = chip_ink_w(t, ch);
++    let key = if !key.is_empty() && f.measure(key) + space + ink_w <= w + 2 * t.m.chip_inset - 2 {
++        key
+     } else {
+-        ch
++        ""
+     };
+-    let k = &t.c;
+-    let r = Rect::new(cx - w / 2, top, w, t.m.chip_h);
+-    // Word, icon, bar and its height.
+-    let quiet = mix(k.bg, k.fg, 110);
+-    let (ink, icon_ink, bar, bar_h) = match ch.look {
+-        Look::Normal => (k.fg, k.accent, quiet, 2),
+-        Look::Main | Look::On => (k.accent, k.accent, k.fg, 2),
+-        Look::Danger | Look::Hold(_) => (k.critical, k.critical, k.critical, 2),
+-        Look::DangerMain => (k.critical, k.critical, k.critical, 3),
+-        Look::Disabled => (k.disabled(), k.disabled(), k.border, 2),
+-        Look::Pressed => (k.fg, k.accent, k.accent, 2),
+-        Look::MainPressed => (k.accent, k.accent, k.accent, 2),
+-        Look::Busy => (k.muted, k.muted, k.muted, 2),
++    let key_w = if key.is_empty() {
++        0
++    } else {
++        f.measure(key) + space
+     };
+-    let foot = top + t.m.chip_h + t.m.chip_foot;
+-    if shadow {
+-        let plate = theme::PICTURE_PLATE;
+-        let sr = Rect::new(r.x + 1, r.y + 1, r.w, r.h);
+-        chip_ink(c, t, sr, ch, plate, plate);
+-        let bw = t.m.chip_bar_w;
+-        c.fill(Rect::new(cx - bw / 2 + 1, foot - 1, bw, 2), plate);
+-    }
+-    chip_ink(c, t, r, ch, ink, icon_ink);
+-    // The bar's foot sits `chip_foot` under the chip, wherever it is drawn.
+-    let bw = t.m.chip_bar_w;
+-    if let Look::Hold(pc) = ch.look {
+-        // Held, the bar runs the chip's width and fills as the hold goes.
+-        let track = Rect::new(cx - w / 2, foot - bar_h, w, bar_h);
+-        c.fill(track, k.border);
+-        let done = w * pc.min(100) as i32 / 100;
+-        c.fill(Rect::new(track.x, track.y, done, bar_h), k.critical);
+-        return;
++    let all = (key_w + ink_w).min(w + 2 * t.m.chip_inset);
++    let x = cx - all / 2;
++    let r = Rect::new(x, top, all, t.m.chip_h);
++    let (word_ink, key_ink) = match ch.look {
++        Look::Normal | Look::Busy | Look::Hold(_) => (k.muted, k.muted),
++        Look::Main | Look::On | Look::Danger => (k.fg, k.muted),
++        Look::Disabled => (k.disabled(), k.disabled()),
++        Look::DangerMain | Look::Pressed | Look::MainPressed => (k.bg, k.bg),
++    };
++    let draw = |c: &mut Canvas, dx: i32, dy: i32, word_ink: Color, key_ink: Color| {
++        let r = Rect::new(r.x + dx, r.y + dy, r.w, r.h);
++        if !key.is_empty() {
++            text_in(c, f, Rect::new(r.x, r.y, key_w, r.h), key, key_ink);
++        }
++        let wr = Rect::new(r.x + key_w, r.y, r.w - key_w, r.h);
++        if icon_only {
++            let s = IconSize::Tiny as i32;
++            icon::draw(
++                c,
++                ch.icon,
++                IconSize::Tiny,
++                wr.x,
++                wr.y + (wr.h - s) / 2,
++                word_ink,
++            );
++        } else {
++            text_in(c, f, wr, &word, word_ink);
++        }
++    };
++    let plate = r.inset(-2);
++    match ch.look {
++        Look::DangerMain | Look::Pressed | Look::MainPressed => {
++            c.fill(plate, k.fg);
++            draw(c, 0, 0, word_ink, key_ink);
++        }
++        Look::Hold(pc) => {
++            draw(c, 0, 0, word_ink, key_ink);
++            // Held, the words turn over from the left as the hold goes.
++            let done = plate.w * pc.min(100) as i32 / 100;
++            if done > 0 {
++                let was =
++                    c.set_clip(Rect::new(plate.x, plate.y, done, plate.h).intersect(&c.clip()));
++                c.fill(plate, k.fg);
++                draw(c, 0, 0, k.bg, k.bg);
++                c.set_clip(was);
++            }
++        }
++        _ => {
++            if shadow {
++                let p = theme::PICTURE_PLATE;
++                draw(c, 1, 1, p, p);
++                draw(c, 0, 0, k.fg, k.fg);
++            } else {
++                draw(c, 0, 0, word_ink, key_ink);
++            }
++        }
+     }
+-    c.fill(Rect::new(cx - bw / 2, foot - bar_h, bw, bar_h), bar);
+ }
+ 
+-/// The action bar: a tab over each of keys 4 to 8 that has one, underlined
+-/// along the screen's bottom edge right above its key. No fill behind them.
++/// The action bar: what each of keys 4 to 8 does, as dim text right over
++/// its key: "4 mark  5 copy  6 paste  7 cut  8 menu". No fill behind.
+ pub fn action_bar(c: &mut Canvas, t: &Theme, chips: &[Chip; 5]) {
+     lint_chips(chips);
+     c.clear(hint_rect(t), t.c.bg);
+     action_chips(c, t, chips, false);
+ }
+ 
+-/// The action bar over a picture: nothing behind the chips, so the
+-/// picture shows whole. Each chip casts a shadow instead.
++/// The action bar over a picture: nothing behind the words, so the
++/// picture shows whole. Each casts a shadow instead.
+ pub fn action_bar_over(c: &mut Canvas, t: &Theme, chips: &[Chip; 5]) {
+     lint_chips(chips);
+     action_chips(c, t, chips, true);
+@@ -828,25 +903,7 @@ fn action_chips(c: &mut Canvas, t: &Theme, chips: &[Chip; 5], shadow: bool) {
+     let top = t.m.height - t.m.chip_foot - t.m.chip_h;
+     let w = bar_widths(t, chips);
+     for (i, ch) in chips.iter().enumerate().filter(|(_, ch)| !ch.is_empty()) {
+-        chip_on(c, t, t.m.softkey_x[i], top, ch, w[i], shadow);
+-        // No key sits under the chip to say which it is: name it above.
+-        if !t.m.keys_under {
+-            let key = Rect::new(
+-                t.m.softkey_x[i] - w[i] / 2,
+-                t.m.height - t.m.hint_h,
+-                w[i],
+-                top - (t.m.height - t.m.hint_h),
+-            );
+-            // Over a picture the number stands as its chip does: on a
+-            // shadow, in the text's colour.
+-            if shadow {
+-                let under = Rect::new(key.x + 1, key.y + 1, key.w, key.h);
+-                text_centre(c, t.f.chip, under, KEY_DIGITS[i], theme::PICTURE_PLATE);
+-                text_centre(c, t.f.chip, key, KEY_DIGITS[i], t.c.fg);
+-            } else {
+-                text_centre(c, t.f.chip, key, KEY_DIGITS[i], t.c.muted);
+-            }
+-        }
++        chip_on(c, t, t.m.softkey_x[i], top, ch, w[i], shadow, KEY_DIGITS[i]);
+     }
+ }
+ 
+@@ -861,7 +918,16 @@ pub fn corner_chip(c: &mut Canvas, t: &Theme, ch: &Chip) {
+         t.c.bg,
+     );
+     let top = t.m.height - t.m.chip_foot - t.m.chip_h;
+-    chip(c, t, t.m.width - w / 2, top, ch, w - 2 * t.m.chip_inset);
++    chip_on(
++        c,
++        t,
++        t.m.width - w / 2,
++        top,
++        ch,
++        w - 2 * t.m.chip_inset,
++        false,
++        KEY_DIGITS[4],
++    );
+ }
+ 
+ /// Search replaces the hint bar: the query, its caret at byte `caret`,
+@@ -890,7 +956,7 @@ pub fn search_bar_esc(t: &Theme) -> Rect {
+ }
+ 
+ /// The search bar with the keys that act on what it finds, on its right:
+-/// a find's `Enter next`, or `Esc cancel`. Keys go from the last while the
++/// a find's `enter next`, or `esc cancel`. Keys go from the last while the
+ /// query would have less than `m.find_query_w`. `mark` hears where each
+ /// key drawn landed, as in [`hint_bar_marked`].
+ pub fn find_bar(
+@@ -904,35 +970,33 @@ pub fn find_bar(
+     let r = hint_rect(t);
+     c.clear(r, t.c.bg);
+     let field = Rect::new(2, r.y + 1, r.w - 4, r.h - 2);
+-    c.pane(field, t.m.radius, t.c.surface);
+-    c.stroke_round_rect(field, t.m.radius, t.c.accent);
++    c.fill(field, t.c.bg);
++    c.stroke_round_rect(field, 0, t.c.muted);
+     let x = t.m.pad - 1;
+-    // Centred on the query's capitals, as a chip's icon is on its word.
+-    let s = IconSize::Small as i32;
++    // Centred on the query's capitals.
++    let s = IconSize::Tiny as i32;
+     let cap_top = r.y + 1 + (r.h - 1 - t.f.body.cap()) / 2;
+     let iy = cap_top + t.f.body.cap() / 2 - s / 2;
+-    icon::draw(c, "search", IconSize::Small, x, iy, t.c.accent);
++    icon::draw(c, "search", IconSize::Tiny, x, iy, t.c.muted);
+     let tx = x + s + 6;
+-    // The query's field ends this far before the first key's pill.
++    // The query's field ends this far before the first key.
+     const QUERY_GAP: i32 = 12;
+     let mut right = r.right() - t.m.pad;
+     let mut n = keys.len();
+     while n > 0 && right - key_row_w(t, &keys[..n]) - QUERY_GAP - tx < t.m.find_query_w {
+         n -= 1;
+     }
+-    let label = Rect::new(0, r.y + 1, 0, r.h - 1);
+     let py = r.y + (r.h - t.m.pill_h + 1) / 2;
+     let mut keys_x = right + KEY_ROW_GAP;
+     for h in keys[..n].iter().rev() {
+-        let lx = text_right(c, t.f.small, right, label, h.label, t.c.muted);
+-        let px = lx - 4 - pills_w(t, h.key);
+-        let style = if h.key == "Enter" {
+-            Pill::Main
+-        } else {
+-            Pill::Normal
+-        };
+-        pills(c, t, px, py, h.key, style);
+-        mark(Rect::new(px, py, right - px, t.m.pill_h), h.key);
++        let h = std::slice::from_ref(h);
++        let px = right - key_row_w(t, h);
++        key_row(c, t, px, py, h);
++        mark(Rect::new(px, py, right - px, t.m.pill_h), h[0].key);
++        if keys_x <= r.right() - t.m.pad {
++            let dot = Rect::new(right, py, KEY_ROW_GAP, t.m.pill_h);
++            text_centre(c, t.f.small, dot, "\u{b7}", t.c.muted);
++        }
+         keys_x = px;
+         right = px - KEY_ROW_GAP;
+     }
+@@ -1052,8 +1116,8 @@ pub fn page_dots(c: &mut Canvas, t: &Theme, right: i32, cy: i32, page: usize, co
+     }
+     for i in 0..count {
+         let x = right - ((count - 1 - i) as i32) * 8 - 3;
+-        let col = if i == page { t.c.accent } else { t.c.border };
+-        c.circle(x as f32, cy as f32, 2.0, col);
++        let col = if i == page { t.c.fg } else { t.c.border };
++        c.fill(Rect::new(x - 2, cy - 2, 4, 4), col);
+     }
+ }
+ 
+@@ -1080,70 +1144,49 @@ pub fn neutral_fill(t: &Theme, selected: bool) -> Color {
+     }
+ }
+ 
+-/// A raised square: flat colour standing `lift` px up on a darker foot.
+-fn raised(c: &mut Canvas, r: Rect, radius: i32, fill: Color, lift: i32) {
+-    if lift > 0 {
+-        let under = Rect::new(r.x, r.y + lift, r.w, r.h);
+-        c.round_rect(under, radius, theme::foot(fill));
+-    }
+-    c.round_rect(r, radius, fill);
+-}
+-
++/// An app's picture: its own art as it is, or else its symbol or letter
++/// in the text's colour in a 1 px box.
+ pub fn badge(c: &mut Canvas, t: &Theme, r: Rect, v: &Visual, selected: bool) {
+     // A row card is a badge too, at its own size.
+     let card = r.w >= t.m.row_card_side;
+-    let (rad, lift) = if card {
+-        // Scaled with the card, so a side card rounds like the middle one.
+-        (t.m.row_card_r * r.w / t.m.row_card, t.m.lift)
+-    } else if r.w >= 32 {
+-        (t.m.badge_r, t.m.lift)
+-    } else {
+-        (t.m.radius, t.m.chip_lift)
+-    };
+-    let symbol = |c: &mut Canvas, name: &str, fill: Color, ink: Color| {
+-        raised(c, r, rad, fill, lift);
+-        let size = if card {
+-            IconSize::Large
+-        } else if r.w >= 32 {
+-            IconSize::Medium
+-        } else {
+-            IconSize::Bar
+-        };
+-        let s = size as i32;
+-        let (x, y) = r.centre(s, s);
+-        icon::draw(c, name, size, x, y, ink);
++    let edge = if selected { t.c.fg } else { t.c.border };
++    let boxed = |c: &mut Canvas| {
++        c.fill(r, t.c.bg);
++        c.stroke_round_rect(r, 0, edge);
+     };
+     match v {
+-        Visual::System { icon: name } => {
+-            symbol(c, name, neutral_fill(t, selected), t.c.accent);
+-        }
+-        Visual::Badge { icon: name, tint } => {
+-            symbol(c, name, *tint, theme::on_tint(*tint));
++        Visual::System { icon: name } | Visual::Badge { icon: name, .. } => {
++            boxed(c);
++            let size = if card {
++                IconSize::Large
++            } else if r.w >= 32 {
++                IconSize::Medium
++            } else {
++                IconSize::Bar
++            };
++            let s = size as i32;
++            let (x, y) = r.centre(s, s);
++            icon::draw(c, name, size, x, y, t.c.fg);
+         }
+-        Visual::Letter { ch, tint } => {
+-            raised(c, r, rad, *tint, lift);
++        Visual::Letter { ch, .. } => {
++            boxed(c);
+             let f = if r.w >= 32 { t.f.title } else { t.f.body_bold };
+             let f = if card { t.f.big } else { f };
+             let mut buf = [0u8; 4];
+-            let up = ch.to_uppercase().next().unwrap_or(*ch);
+-            text_centre(c, f, r, up.encode_utf8(&mut buf), theme::on_tint(*tint));
++            let low = ch.to_lowercase().next().unwrap_or(*ch);
++            text_centre(c, f, r, low.encode_utf8(&mut buf), t.c.fg);
+         }
+         Visual::Image(img) => {
+-            raised(c, r, rad, neutral_fill(t, selected), lift);
+             let (x, y) = r.centre(img.w, img.h);
+             c.image(x, y, img);
+         }
+     }
+ }
+ 
+-/// The selection behind a tile, an app row or a switcher card: a pane
+-/// standing on a foot, as a badge does.
++/// The selection around a tile, an app row or a switcher card: a 1 px
++/// frame in the text's colour, square.
+ pub fn selection(c: &mut Canvas, t: &Theme, r: Rect) {
+-    let under = Rect::new(r.x, r.y + t.m.lift, r.w, r.h);
+-    c.round_rect(under, t.m.radius_large, theme::foot(t.c.surface));
+-    c.pane(r, t.m.radius_large, t.c.surface);
+-    // The frosted pane alone is faint over a bright wallpaper.
+-    c.stroke_round_rect(r, t.m.radius_large, t.c.edge());
++    c.stroke_round_rect(r, 0, t.c.fg);
+ }
+ 
+ /// What a grid tile or list row shows for one app.
+@@ -1184,13 +1227,14 @@ pub fn tile_content(c: &mut Canvas, t: &Theme, r: Rect, item: &AppItem, selected
+     count_badge(c, t, br, item.count);
+     if item.pinned {
+         let s = IconSize::Tiny as i32;
+-        let col = if selected { t.c.accent } else { t.c.muted };
++        let col = if selected { t.c.fg } else { t.c.muted };
+         icon::draw(c, "pin", IconSize::Tiny, r.right() - 5 - s, r.y + 4, col);
+     }
+     let col = if selected { t.c.fg } else { soft(t) };
+-    let w = f.measure(item.label).min(r.w - 8);
++    let label = label_case(item.label);
++    let w = f.measure(&label).min(r.w - 8);
+     let y = br.bottom() + gap + f.cap();
+-    f.draw_elided(c, r.x + (r.w - w) / 2, y, item.label, r.w - 8, col);
++    f.draw_elided(c, r.x + (r.w - w) / 2, y, &label, r.w - 8, col);
+ }
+ 
+ /// A count on a badge's top-right corner, in accent, ringed in the
+@@ -1205,10 +1249,10 @@ pub fn count_badge(c: &mut Canvas, t: &Theme, badge: Rect, n: u32) {
+         n.to_string()
+     };
+     let w = (t.f.small_bold.measure(&text) + 6).max(13);
+-    let r = Rect::new(badge.right() - w + 4, badge.y - 4, w, 13);
+-    c.round_rect(r.inset(-2), 8, t.c.bg);
+-    c.round_rect(r, 7, t.c.accent);
+-    text_centre(c, t.f.small_bold, r, &text, t.c.accent_fg);
++    let r = Rect::new(badge.right() - w + 4, badge.y - 4, w, 14);
++    c.fill(r.inset(-1), t.c.bg);
++    c.fill(r, t.c.fg);
++    text_centre(c, t.f.small_bold, r, &text, t.c.bg);
+ }
+ 
+ /// A notice over whatever is in front: the app's picture and name, then
+@@ -1223,19 +1267,20 @@ pub fn notice_toast(
+     title: &str,
+ ) -> Rect {
+     let s = IconSize::Tiny as i32;
+-    let aw = t.f.small_bold.measure(app);
++    let aw = t.f.small_bold.measure(&label_case(app));
+     let tw = t.f.small.measure(title);
+     let w = (8 + s + 5 + aw + 6 + tw + 10).min(t.m.width - 2 * t.m.margin);
+     let h = t.m.toast_h;
+     let r = Rect::new((t.m.width - w) / 2, bottom - h - 4, w, h);
+     lifted(c, t, r, t.m.radius_large);
++    c.stroke_round_rect(r, 0, t.c.muted);
+     slot_visual(c, t, Rect::new(r.x + 8, r.y + (h - s) / 2, s, s), visual);
+     let x = r.x + 8 + s + 5;
+     let x = text_in(
+         c,
+         t.f.small_bold,
+         Rect::new(x, r.y, aw.min(r.right() - 8 - x), h),
+-        app,
++        &label_case(app),
+         t.c.fg,
+     ) + 6;
+     if x < r.right() - 8 {
+@@ -1253,7 +1298,7 @@ pub fn notice_toast(
+ /// The pin icon with its right edge at `right`.
+ fn pin_mark(c: &mut Canvas, t: &Theme, right: i32, y: i32, selected: bool) {
+     let s = IconSize::Small as i32;
+-    let col = if selected { t.c.accent } else { t.c.muted };
++    let col = if selected { t.c.fg } else { t.c.muted };
+     icon::draw(c, "pin", IconSize::Small, right - s, y, col);
+ }
+ 
+@@ -1300,12 +1345,13 @@ pub fn app_row_content(
+     }
+     let name = if selected { t.f.body_bold } else { t.f.body };
+     let col = if selected { t.c.fg } else { soft(t) };
++    let text = label_case(item.label);
+     if item.note.is_empty() {
+         let lr = Rect::new(x, r.y, right - x, r.h);
+-        label(c, t, name, lr, item.label, col, slide);
++        label(c, t, name, lr, &text, col, slide);
+     } else {
+         let (y1, y2) = two_lines(t, r, name);
+-        label_at(c, t, name, (x, y1, right - x), item.label, col, slide);
++        label_at(c, t, name, (x, y1, right - x), &text, col, slide);
+         t.f.small
+             .draw_elided(c, x, y2, item.note, right - x, t.c.muted);
+     }
+@@ -1347,7 +1393,7 @@ pub fn card_content(c: &mut Canvas, t: &Theme, r: Rect, card: &Card, selected: b
+     badge(c, t, br, &card.visual, selected);
+     if card.paused {
+         let (under, ink) = if selected {
+-            (t.c.surface, t.c.fg)
++            (t.c.bg, t.c.fg)
+         } else {
+             (t.c.bg, soft(t))
+         };
+@@ -1356,7 +1402,7 @@ pub fn card_content(c: &mut Canvas, t: &Theme, r: Rect, card: &Card, selected: b
+     let f = if selected { t.f.body_bold } else { t.f.body };
+     let col = if selected { t.c.fg } else { soft(t) };
+     let lr = Rect::new(r.x + 4, br.bottom() + 6, r.w - 8, 18);
+-    text_centre(c, f, lr, card.label, col);
++    text_centre(c, f, lr, &label_case(card.label), col);
+     let nr = Rect::new(r.x + 4, lr.bottom(), r.w - 8, line_h);
+     if !card.note.is_empty() {
+         text_centre(c, t.f.small, nr, card.note, t.c.muted);
+@@ -1386,16 +1432,13 @@ pub fn meter(c: &mut Canvas, t: &Theme, r: Rect, label: &str, value: &str, share
+     let line = Rect::new(r.x, r.y, r.w, bar.y - 2 - r.y);
+     text_in(c, f, line, label, t.c.muted);
+     text_right(c, f, r.right(), line, value, soft(t));
+-    c.round_rect(bar, 1, t.c.border);
++    c.fill(bar, t.c.border);
+     let fill = (bar.w as f32 * share.clamp(0.0, 1.0)).round() as i32;
+     if fill > 0 {
+-        c.round_rect(Rect::new(bar.x, bar.y, fill, bar.h), 1, t.c.accent);
++        c.fill(Rect::new(bar.x, bar.y, fill, bar.h), t.c.fg);
+     }
+ }
+ 
+-/// What an armed row says on its right.
+-const PRESS_AGAIN: &str = "Press again";
+-
+ #[derive(Clone, Copy)]
+ pub enum Trailing<'a> {
+     None,
+@@ -1432,8 +1475,9 @@ pub struct Row<'a> {
+     pub trailing: Trailing<'a>,
+ }
+ 
+-/// A settings row. A bar on the left marks the selection, so dense lists stay
+-/// calm. Given `slide`, a label too long slides once while selected.
++/// A settings row: an icon, the label and what is on its right. The
++/// selected row is in reverse. Given `slide`, a label too long slides once
++/// while selected.
+ pub fn list_row(
+     c: &mut Canvas,
+     t: &Theme,
+@@ -1448,8 +1492,8 @@ pub fn list_row(
+     row_body(c, t, r, row, (selected, slide), false, true);
+ }
+ 
+-/// A row whose icon stands alone in its tint, with no tile behind it: for
+-/// long lists of files, where a tile on every row is noise.
++/// A row of a long list of files: the same as [`list_row`], its names kept
++/// as they are.
+ pub fn plain_row(
+     c: &mut Canvas,
+     t: &Theme,
+@@ -1461,41 +1505,22 @@ pub fn plain_row(
+     if selected {
+         row_selection(c, t, r);
+     }
+-    // In the tile's column, so labels line up with tiled rows.
+-    if let Some(name) = row.icon.filter(|n| !n.is_empty()) {
+-        let s = IconSize::Bar as i32;
+-        let col = Rect::new(r.x + 4, r.y, t.m.row_icon, r.h);
+-        let (ix, iy) = col.centre(s, s);
+-        icon::draw(c, name, IconSize::Bar, ix, iy, row.tint);
+-    }
+-    let body = Row {
+-        icon: row.icon.map(|_| ""),
+-        ..*row
+-    };
+-    row_body(c, t, r, &body, (selected, slide), false, true);
++    row_body(c, t, r, row, (selected, slide), false, false);
+ }
+ 
+-/// A selected row: `surface` standing on a 1 px foot.
++/// A selected row: filled with the text's colour, its words in reverse.
+ fn row_selection(c: &mut Canvas, t: &Theme, r: Rect) {
+-    let under = Rect::new(r.x, r.y + t.m.chip_lift, r.w, r.h);
+-    c.round_rect(under, t.m.radius, theme::foot(t.c.surface));
+-    c.round_rect(r, t.m.radius, t.c.surface);
++    c.fill(r, t.c.fg);
+ }
+ 
+-/// A row picked for an action on many: a pale accent wash. Drawn before the
+-/// row, under the selection when it is also selected.
++/// A row picked for an action on many: a grey fill. Drawn before the row,
++/// under the selection when it is also selected.
+ pub fn marked_row(c: &mut Canvas, t: &Theme, r: Rect) {
+-    c.round_rect(r, t.m.radius, mix(t.c.bg, t.c.accent, 48));
+-}
+-
+-/// A selected menu row: an accent wash, as the menu is itself a surface.
+-fn menu_selection(c: &mut Canvas, t: &Theme, r: Rect) {
+-    c.round_rect(r, t.m.radius, mix(t.c.surface, t.c.accent, 70));
++    c.fill(r, mix(t.c.bg, t.c.fg, 48));
+ }
+ 
+-/// A row of an app menu: a list row with its keys in pills on the right,
+-/// in a column `keys_w` wide so values line up. A `dim` row can't be used
+-/// now.
++/// A row of an app menu: a list row with its keys on the right, in a
++/// column `keys_w` wide so values line up. A `dim` row can't be used now.
+ #[allow(clippy::too_many_arguments)]
+ pub fn menu_row(
+     c: &mut Canvas,
+@@ -1509,20 +1534,24 @@ pub fn menu_row(
+     slide: Option<&Marquee>,
+ ) {
+     if selected {
+-        menu_selection(c, t, r);
++        row_selection(c, t, r);
+     }
+     let right = r.right() - 8;
+     if !keys.is_empty() {
+         let w = pills_w(t, keys);
+-        let style = if dim { Pill::Dim } else { Pill::Normal };
+-        pills(c, t, right - w, r.y + (r.h - t.m.pill_h) / 2, keys, style);
++        let ink = match (selected, dim) {
++            (true, _) => on_fill(t).1,
++            (false, true) => t.c.disabled(),
++            (false, false) => t.c.muted,
++        };
++        keys_ink(c, t, right - w, r.y + (r.h - t.m.pill_h) / 2, keys, ink);
+     }
+     let gap = if keys_w > 0 { keys_w + 6 } else { 0 };
+     let body = Rect::new(r.x, r.y, r.w - gap, r.h);
+-    row_body(c, t, body, row, (selected, slide), dim, false);
++    row_body(c, t, body, row, (selected, slide), dim, true);
+ }
+ 
+-/// How a key pill is drawn.
++/// How a key is drawn.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Pill {
+     Normal,
+@@ -1532,53 +1561,34 @@ pub enum Pill {
+     Main,
+ }
+ 
+-/// The space between two pills of one key's `f x`.
+-pub const PILL_GAP: i32 = 3;
++/// The space between two keys of one chord, `fn x`: a space.
++pub const PILL_GAP: i32 = 8;
+ 
+-/// The width of `keys` as pills: one pill per space-separated key.
++/// The width of `keys` as [`pills`] draws them.
+ pub fn pills_w(t: &Theme, keys: &str) -> i32 {
+-    let mut w = 0;
+-    for k in keys.split(' ').filter(|k| !k.is_empty()) {
+-        if w > 0 {
+-            w += PILL_GAP;
+-        }
+-        w += pill_w(t, k);
+-    }
+-    w
++    t.f.small.measure(&keys.to_lowercase())
+ }
+ 
+-fn pill_w(t: &Theme, key: &str) -> i32 {
+-    (t.f.small_bold.measure(key) + 10).max(t.m.pill_h)
+-}
+-
+-/// Draws `keys` as pills from `x`, top at `y`. Returns the right edge.
++/// Draws `keys` from `x`, top at `y`, as plain text in lower case: "fn h",
++/// "ctrl+c". Returns the right edge.
+ pub fn pills(c: &mut Canvas, t: &Theme, x: i32, y: i32, keys: &str, style: Pill) -> i32 {
+-    let (fill, ink) = match style {
+-        Pill::Normal => (t.c.border, t.c.fg),
+-        Pill::Dim => (t.c.border, t.c.muted),
+-        Pill::Main => (t.c.accent, t.c.accent_fg),
++    let ink = match style {
++        Pill::Normal => t.c.soft(),
++        Pill::Dim => t.c.disabled(),
++        Pill::Main => t.c.fg,
+     };
+-    let mut x = x;
+-    for k in keys.split(' ').filter(|k| !k.is_empty()) {
+-        let pill = Rect::new(x, y, pill_w(t, k), t.m.pill_h);
+-        // A keycap: flat, standing on its foot.
+-        let pill = Rect::new(pill.x, pill.y, pill.w, pill.h - t.m.chip_lift);
+-        raised(c, pill, t.m.radius_small, fill, t.m.chip_lift);
+-        text_centre(
+-            c,
+-            t.f.small_bold,
+-            Rect::new(pill.x, pill.y, pill.w, pill.h - 1),
+-            k,
+-            ink,
+-        );
+-        x = pill.right() + PILL_GAP;
+-    }
+-    x - PILL_GAP
++    keys_ink(c, t, x, y, keys, ink)
++}
++
++fn keys_ink(c: &mut Canvas, t: &Theme, x: i32, y: i32, keys: &str, ink: Color) -> i32 {
++    let keys = keys.to_lowercase();
++    let r = Rect::new(x, y, t.f.small.measure(&keys), t.m.pill_h);
++    text_in(c, t.f.small, r, &keys, ink)
+ }
+ 
+-/// A line of a Keys screen: the keys in pills, what they do, and a value on
+-/// the right. Labels start `keys_w` in, so they line up, unless the keys
+-/// need more room.
++/// A line of a Keys screen: the keys, what they do, and a value on the
++/// right. Labels start `keys_w` in, so they line up, unless the keys need
++/// more room.
+ pub fn keys_line(
+     c: &mut Canvas,
+     t: &Theme,
+@@ -1591,37 +1601,39 @@ pub fn keys_line(
+     let x = r.x + 9;
+     let y = r.y + (r.h - t.m.pill_h) / 2;
+     // Keys wider than the column push their label right, never under it.
+-    let end = pills(c, t, x, y, keys, Pill::Normal);
++    let end = keys_ink(c, t, x, y, keys, t.c.fg);
+     let mut right = r.right() - 8;
+     if !value.is_empty() {
+         right = text_right(c, t.f.small, right, r, value, t.c.muted) - 8;
+     }
+     let lx = (x + keys_w).max(end) + 8;
++    let label = label_case(label);
+     text_in(
+         c,
+         t.f.small,
+         Rect::new(lx, r.y, right - lx, r.h),
+-        label,
+-        t.c.fg,
++        &label,
++        t.c.muted,
+     );
+ }
+ 
+-/// A settings row's icon on a lit square of `fill`, at the row's left, or
+-/// just its room when `name` is empty. Returns where the label starts.
+-fn icon_tile(c: &mut Canvas, t: &Theme, r: Rect, name: &str, fill: Color, ink: Color) -> i32 {
++/// A row's icon in one ink at the row's left, in the column a settings
++/// row keeps for it, or just its room when `name` is empty. Returns where
++/// the label starts.
++fn icon_tile(c: &mut Canvas, t: &Theme, r: Rect, name: &str, ink: Color) -> i32 {
+     let s = t.m.row_icon;
+     let sq = Rect::new(r.x + 4, r.y + (r.h - s) / 2, s, s);
+     if !name.is_empty() {
+-        raised(c, sq, t.m.radius, fill, t.m.chip_lift);
+-        let i = IconSize::Tiny as i32;
++        let i = IconSize::Small as i32;
+         let (ix, iy) = sq.centre(i, i);
+-        icon::draw(c, name, IconSize::Tiny, ix, iy, ink);
++        icon::draw(c, name, IconSize::Small, ix, iy, ink);
+     }
+     sq.right() + 9
+ }
+ 
+-/// A row's icon, label and what is on its right. With `tile`, the icon
+-/// sits on a lit square of its tint, as a settings row's does.
++/// A row's icon, label and what is on its right, all in one ink: the
++/// text's colours, or in reverse on a selected row. With `words`, a label
++/// reads in lower case ([`label_case`]); without, names keep theirs.
+ /// `sel`: whether the row is selected, and the marquee its label may
+ /// slide in then.
+ fn row_body(
+@@ -1631,67 +1643,72 @@ fn row_body(
+     row: &Row,
+     sel: (bool, Option<&Marquee>),
+     dim: bool,
+-    tile: bool,
++    words: bool,
+ ) {
+     let (selected, slide) = (sel.0, sel.1.filter(|_| sel.0));
++    let (ink, muted) = if selected {
++        on_fill(t)
++    } else {
++        (t.c.fg, t.c.muted)
++    };
+     let mut x = r.x + 9;
+     if let Some(name) = row.icon {
+-        if tile {
+-            x = icon_tile(c, t, r, name, row.tint, theme::on_tint(row.tint));
+-        } else {
+-            let s = IconSize::Small as i32;
+-            icon::draw(c, name, IconSize::Small, x, r.y + (r.h - s) / 2, row.tint);
+-            x += s + 9;
+-        }
++        x = icon_tile(c, t, r, name, muted);
+     }
+     let mut right = r.right() - 8;
+-    let muted = t.c.muted;
++    // A network's name is a name, whatever its case.
++    let words = words && !matches!(row.trailing, Trailing::Signal { .. });
++    let text = if words {
++        label_case(row.label)
++    } else {
++        std::borrow::Cow::Borrowed(row.label)
++    };
+     // A value gives way to the label: the label keeps its width, and a
+     // value too long for the rest is cut, down to a floor.
+     let label_f = if selected { t.f.body_bold } else { t.f.body };
+-    let value_max = |right: i32| (right - x - label_f.measure(row.label) - 12).max(48);
++    let value_max = |right: i32| (right - x - label_f.measure(&text) - 12).max(48);
+     match row.trailing {
+         Trailing::None => {}
+         Trailing::Chevron => {
+             right = chevron(c, right, r, muted) - 4;
+         }
+         Trailing::Value(v) => {
+-            right = value_right(c, t.f.small, right, r, v, muted, value_max(right)) - 8;
++            let v = value_case(v);
++            right = value_right(c, t.f.small, right, r, &v, muted, value_max(right)) - 8;
+         }
+         Trailing::ValueChevron(v) => {
++            let v = value_case(v);
+             right = chevron(c, right, r, muted) - 3;
+-            right = value_right(c, t.f.small, right, r, v, muted, value_max(right)) - 8;
++            right = value_right(c, t.f.small, right, r, &v, muted, value_max(right)) - 8;
+         }
+         Trailing::Toggle(on) => {
+-            right = toggle(c, t, right, r, on) - 8;
++            right = toggle_ink(c, right, r, on, ink, muted) - 8;
+         }
+         Trailing::Armed => {
+-            right = text_right(c, t.f.small_bold, right, r, PRESS_AGAIN, t.c.warning) - 8;
++            right = text_right(c, t.f.small_bold, right, r, "press again", ink) - 8;
+         }
+         Trailing::Choice(v) => {
+-            let arrow = if selected { t.c.accent } else { muted };
+-            let col = if selected { t.c.fg } else { muted };
+-            right = text_right(c, t.f.small_bold, right, r, "\u{203a}", arrow) - 6;
+-            right = text_right(c, t.f.small, right, r, v, col) - 6;
+-            right = text_right(c, t.f.small_bold, right, r, "\u{2039}", arrow) - 8;
++            let col = if selected { ink } else { muted };
++            let v = value_case(v);
++            right = text_right(c, t.f.small_bold, right, r, "\u{203a}", col) - 6;
++            right = text_right(c, t.f.small, right, r, &v, col) - 6;
++            right = text_right(c, t.f.small_bold, right, r, "\u{2039}", col) - 8;
+         }
+         Trailing::Level(p) => {
+-            let arrow = if selected { t.c.accent } else { muted };
+-            let col = if selected { t.c.fg } else { muted };
++            let col = if selected { ink } else { muted };
+             let label = Percent::new(p);
+-            right = text_right(c, t.f.small_bold, right, r, "\u{203a}", arrow) - 6;
++            right = text_right(c, t.f.small_bold, right, r, "\u{203a}", col) - 6;
+             let w = t.f.small.measure("100%");
+             text_right(c, t.f.small, right, r, label.as_str(), col);
+             right -= w + 6;
+             let bar = Rect::new(right - 40, r.y + (r.h - 4) / 2, 40, 4);
+-            c.round_rect(bar, 2, t.c.border);
++            c.stroke_round_rect(bar, 0, col);
+             let fill = (bar.w * p.min(100) as i32 + 50) / 100;
+             if fill > 0 {
+-                let on = if selected { t.c.accent } else { muted };
+-                c.round_rect(Rect::new(bar.x, bar.y, fill, bar.h), 2, on);
++                c.fill(Rect::new(bar.x, bar.y, fill, bar.h), col);
+             }
+             right = bar.x - 6;
+-            right = text_right(c, t.f.small_bold, right, r, "\u{2039}", arrow) - 8;
++            right = text_right(c, t.f.small_bold, right, r, "\u{2039}", col) - 8;
+         }
+         Trailing::Check => {
+             let s = IconSize::Small as i32;
+@@ -1701,16 +1718,25 @@ fn row_body(
+                 IconSize::Small,
+                 right - s,
+                 r.y + (r.h - s) / 2,
+-                t.c.accent,
++                ink,
+             );
+             right -= s + 8;
+         }
+-        Trailing::Tag(word, tone) => {
+-            right = tag(c, t, right, r, word, tone) - 8;
++        Trailing::Tag(word, _) => {
++            right = tag_ink(
++                c,
++                t,
++                right,
++                r,
++                word,
++                ink,
++                if selected { t.c.fg } else { t.c.bg },
++            ) - 8;
+         }
+         Trailing::Signal { level, secure } => {
+-            let bars = Rect::new(right - 11, r.y + (r.h - 9) / 2, 11, 9);
+-            signal_bars(c, bars.x, bars.y, bars.h, level, t.c.fg, t.c.border);
++            let off = if selected { muted } else { t.c.border };
++            let bars = Rect::new(right - 11, r.y + (r.h - 8) / 2, 11, 8);
++            signal_bars(c, bars.x, bars.y, bars.h, level, ink, off);
+             right -= 11 + 7;
+             if secure {
+                 let s = IconSize::Small as i32;
+@@ -1728,8 +1754,9 @@ fn row_body(
+     }
+     let f = if selected { t.f.body_bold } else { t.f.body };
+     let col = match (dim, selected) {
+-        (true, _) => muted,
+-        (false, true) => t.c.fg,
++        (true, false) => t.c.muted,
++        (true, true) => muted,
++        (false, true) => ink,
+         (false, false) => soft(t),
+     };
+     label(
+@@ -1737,7 +1764,7 @@ fn row_body(
+         t,
+         f,
+         Rect::new(x, r.y, right - x, r.h),
+-        row.label,
++        &text,
+         col,
+         slide,
+     );
+@@ -1782,26 +1809,32 @@ fn chevron(c: &mut Canvas, right: i32, r: Rect, color: Color) -> i32 {
+     right - s
+ }
+ 
++/// A toggle as a square: filled when on, hollow when off.
+ pub fn toggle(c: &mut Canvas, t: &Theme, right: i32, r: Rect, on: bool) -> i32 {
+-    let (w, h) = (22, 12);
+-    let tr = Rect::new(right - w, r.y + (r.h - h) / 2, w, h);
+-    let track = if on { t.c.accent } else { t.c.border };
+-    c.round_rect(tr, h / 2, track);
+-    let knob = if on { t.c.accent_fg } else { t.c.muted };
+-    let cx = if on { tr.right() - h / 2 } else { tr.x + h / 2 };
+-    c.circle(cx as f32, (tr.y + h / 2) as f32, 4.0, knob);
+-    tr.x
++    toggle_ink(c, right, r, on, t.c.fg, t.c.muted)
++}
++
++fn toggle_ink(c: &mut Canvas, right: i32, r: Rect, on: bool, ink: Color, off: Color) -> i32 {
++    let s = 10;
++    let sq = Rect::new(right - s, r.y + (r.h - s) / 2, s, s);
++    if on {
++        c.fill(sq, ink);
++    } else {
++        c.stroke_round_rect(sq, 0, off);
++    }
++    sq.x
+ }
+ 
+-/// A small header above a group of rows.
++/// A small header above a group of rows: its words dim and in capitals,
++/// then a thin rule to the right edge.
+ pub fn section(c: &mut Canvas, t: &Theme, r: Rect, label: &str) {
+-    text_in(
+-        c,
+-        t.f.small_bold,
+-        Rect::new(r.x + 9, r.y, r.w - 9, r.h),
+-        label,
+-        t.c.accent,
+-    );
++    let label = label.to_uppercase();
++    let lr = Rect::new(r.x + 9, r.y, r.w - 9, r.h);
++    let end = text_in(c, t.f.small, lr, &label, t.c.muted) + 6;
++    let y = r.y + (r.h + t.f.small.cap()) / 2 - t.f.small.cap() / 2;
++    if end < r.right() - 4 {
++        c.hline(end, r.right() - 4, y, t.c.border);
++    }
+ }
+ 
+ /// A QR code for a phone camera on the left of `r`, as large as it allows,
+@@ -1843,7 +1876,7 @@ pub fn qr_card(c: &mut Canvas, t: &Theme, r: Rect, text: &str, lines: &[(&str, &
+             c,
+             t.f.small,
+             Rect::new(tx, y, tw, t.m.field_label_h),
+-            label,
++            &label_case(label),
+             t.c.muted,
+         );
+         y += t.m.field_label_h;
+@@ -1859,7 +1892,13 @@ pub fn qr_card(c: &mut Canvas, t: &Theme, r: Rect, text: &str, lines: &[(&str, &
+ /// Label on the left in sans, value on the right in mono: a readout.
+ pub fn readout(c: &mut Canvas, t: &Theme, r: Rect, label: &str, value: &str) {
+     let x = r.x + 9;
+-    text_in(c, t.f.small, Rect::new(x, r.y, 76, r.h), label, t.c.muted);
++    text_in(
++        c,
++        t.f.small,
++        Rect::new(x, r.y, 76, r.h),
++        &label_case(label),
++        t.c.muted,
++    );
+     let vx = x + 78;
+     text_in(
+         c,
+@@ -1904,18 +1943,22 @@ pub fn slider(
+         let h = t.m.slider_tick_h;
+         c.fill(Rect::new(x_of(i), y + th / 2 - h / 2, 1, h), ink);
+     }
+-    let cy = y as f32 + th as f32 / 2.0;
+-    c.circle(x_of(at) as f32, cy, t.m.knob_r as f32, t.c.accent);
++    // The knob: a block across the track.
++    let k = t.m.knob_r;
++    c.fill(
++        Rect::new(x_of(at) - 1, y + th / 2 - k, 3, 2 * k),
++        t.c.accent,
++    );
+ }
+ 
+ /// The selected tile of a grid: a ring in `accent` just outside it, two
+ /// pixels thick, so the picture inside stays whole.
+ pub fn tile_focus(c: &mut Canvas, t: &Theme, r: Rect) {
+     let o = Rect::new(r.x - 2, r.y - 2, r.w + 4, r.h + 4);
+-    c.fill(Rect::new(o.x, o.y, o.w, 2), t.c.accent);
+-    c.fill(Rect::new(o.x, o.bottom() - 2, o.w, 2), t.c.accent);
+-    c.fill(Rect::new(o.x, o.y, 2, o.h), t.c.accent);
+-    c.fill(Rect::new(o.right() - 2, o.y, 2, o.h), t.c.accent);
++    c.fill(Rect::new(o.x, o.y, o.w, 2), t.c.fg);
++    c.fill(Rect::new(o.x, o.bottom() - 2, o.w, 2), t.c.fg);
++    c.fill(Rect::new(o.x, o.y, 2, o.h), t.c.fg);
++    c.fill(Rect::new(o.right() - 2, o.y, 2, o.h), t.c.fg);
+ }
+ 
+ /// Text input. `masked` shows dots. `cursor`, a byte offset into `text`,
+@@ -1929,17 +1972,10 @@ pub fn text_field(
+     cursor: Option<usize>,
+     placeholder: &str,
+ ) {
+-    // Over a picture, a pane; on a card or a page, a well of `bg`.
+-    if c.has_backdrop() {
+-        c.pane(r, t.m.radius, t.c.surface);
+-    } else {
+-        c.round_rect(r, t.m.radius, t.c.bg);
+-    }
+-    let edge = if cursor.is_some() {
+-        t.c.accent
+-    } else {
+-        t.c.border
+-    };
++    // A box of `bg` with a 1 px edge: the text's colour while it has
++    // focus.
++    c.fill(r, t.c.bg);
++    let edge = if cursor.is_some() { t.c.fg } else { t.c.muted };
+     c.stroke_round_rect(r, t.m.radius, edge);
+     let inner = Rect::new(r.x + 8, r.y, r.w - 16, r.h);
+     let f = t.f.body;
+@@ -2028,7 +2064,7 @@ pub struct Field<'a> {
+ /// the field, and its error line. Returns the height it took.
+ pub fn form_field(c: &mut Canvas, t: &Theme, r: Rect, f: &Field) -> i32 {
+     let lr = Rect::new(r.x + 3, r.y, r.w - 6, t.m.field_label_h - 1);
+-    text_in(c, t.f.small, lr, f.label, t.c.muted);
++    text_in(c, t.f.small, lr, &label_case(f.label), t.c.muted);
+     let fr = Rect::new(r.x, r.y + t.m.field_label_h, r.w, t.m.field_h);
+     text_field(c, t, fr, f.text, f.masked, f.cursor, f.placeholder);
+     let Some(why) = f.error else {
+@@ -2049,19 +2085,11 @@ pub fn field_note(c: &mut Canvas, t: &Theme, fr: Rect, note: &str) -> i32 {
+ /// What is wrong with the field at `fr`: a red edge, and `why` on a line
+ /// under it. Returns that line's foot.
+ pub fn field_error(c: &mut Canvas, t: &Theme, fr: Rect, why: &str) -> i32 {
+-    c.stroke_round_rect(fr, t.m.radius, t.c.critical);
+-    let s = IconSize::Tiny as i32;
++    // Twice as thick, and the words in bold: no colour says it.
++    c.stroke_round_rect(fr, 0, t.c.fg);
++    c.stroke_round_rect(fr.inset(1), 0, t.c.fg);
+     let nr = Rect::new(fr.x + 3, fr.bottom() + 2, fr.w - 6, t.m.field_note_h);
+-    icon::draw(
+-        c,
+-        "triangle-alert",
+-        IconSize::Tiny,
+-        nr.x,
+-        nr.y + (nr.h - s) / 2,
+-        t.c.critical,
+-    );
+-    let tr = Rect::new(nr.x + s + 4, nr.y, nr.w - s - 4, nr.h);
+-    text_in(c, t.f.small, tr, why, t.c.critical);
++    text_in(c, t.f.small_bold, nr, why, t.c.fg);
+     nr.bottom()
+ }
+ 
+@@ -2071,21 +2099,24 @@ pub fn scrim(c: &mut Canvas, t: &Theme, r: Rect) {
+     c.fill_alpha(r, t.c.bg, 160);
+ }
+ 
+-/// A card with a title, edged in `edge`: `accent`, or `critical` for one
+-/// that loses data. Returns the body.
+-pub fn card(c: &mut Canvas, t: &Theme, r: Rect, title: &str, edge: Color) -> Rect {
++/// A dialog: a box on the page's ground with a 1 px edge, its title in
++/// bold lower case over a rule. `edge` is kept for callers: every card is
++/// edged in the text's colour. Returns the body.
++pub fn card(c: &mut Canvas, t: &Theme, r: Rect, title: &str, _edge: Color) -> Rect {
+     lifted(c, t, r, t.m.card_r);
+-    c.stroke_round_rect(r, t.m.card_r, mix(t.c.surface, edge, 120));
++    c.stroke_round_rect(r, 0, t.c.fg);
+     let head = card_head(t, r);
+-    text_in(c, t.f.body_bold, head, title, t.c.fg);
++    text_in(c, t.f.body_bold, head, &label_case(title), t.c.fg);
+     let y = head.bottom() + t.m.card_gap;
++    c.hline(r.x + 1, r.right() - 1, y - t.m.card_gap / 2 - 1, t.c.border);
+     let i = t.m.card_inset;
+     Rect::new(r.x + i, y, r.w - 2 * i, r.bottom() - 1 - t.m.card_pad - y)
+ }
+ 
+-/// A card's ground: a soft shadow around it, a lit surface, a bright rim.
+-fn lifted(c: &mut Canvas, t: &Theme, r: Rect, rad: i32) {
+-    raised(c, r, rad, t.c.surface, t.m.lift);
++/// A card's ground: the page's own colour, so it reads as a box drawn on
++/// the page.
++fn lifted(c: &mut Canvas, t: &Theme, r: Rect, _rad: i32) {
++    c.fill(r, t.c.bg);
+ }
+ 
+ /// The title's line, placed so its capitals start `card_pad` below the edge.
+@@ -2102,9 +2133,9 @@ pub fn card_h(t: &Theme, body_h: i32) -> i32 {
+     1 + t.m.card_pad - lead + 18 + t.m.card_gap + body_h + t.m.card_pad + 1
+ }
+ 
+-/// A short line in a card that floats above `bottom`, with its tone's icon.
+-/// `held` fills a bar along its foot, 0 to 100, for a key that must be held.
+-/// Returns where it went.
++/// A short line in a box that floats above `bottom`. A warning or an
++/// error is in bold. `held` fills a line along its foot, 0 to 100, for a
++/// key that must be held. Returns where it went.
+ pub fn toast(
+     c: &mut Canvas,
+     t: &Theme,
+@@ -2113,29 +2144,23 @@ pub fn toast(
+     text: &str,
+     held: Option<u8>,
+ ) -> Rect {
+-    let s = IconSize::Tiny as i32;
+-    let w = (8 + s + 5 + t.f.small_bold.measure(text) + 10).min(t.m.width - 2 * t.m.margin);
++    let f = match tone {
++        Tone::Warning | Tone::Critical => t.f.small_bold,
++        _ => t.f.small,
++    };
++    let w = (10 + f.measure(text) + 10).min(t.m.width - 2 * t.m.margin);
+     let h = t.m.toast_h;
+     let r = Rect::new((t.m.width - w) / 2, bottom - h - 4, w, h);
+-    let col = t.c.tone(tone);
+-    lifted(c, t, r, t.m.radius_large);
+-    icon::draw(
+-        c,
+-        tone.icon(),
+-        IconSize::Tiny,
+-        r.x + 8,
+-        r.y + (h - s) / 2,
+-        col,
+-    );
+-    let tx = r.x + 8 + s + 5;
+-    let tr = Rect::new(tx, r.y, r.right() - 8 - tx, h);
+-    text_in(c, t.f.small_bold, tr, text, t.c.fg);
++    lifted(c, t, r, 0);
++    c.stroke_round_rect(r, 0, t.c.muted);
++    let tr = Rect::new(r.x + 10, r.y, r.w - 20, h);
++    text_in(c, f, tr, text, t.c.fg);
+     if let Some(pc) = held {
+         let bar = Rect::new(r.x + 4, r.bottom() - 4, r.w - 8, 2);
+         c.fill(bar, t.c.border);
+         c.fill(
+             Rect::new(bar.x, bar.y, bar.w * pc.min(100) as i32 / 100, 2),
+-            col,
++            t.c.fg,
+         );
+     }
+     r
+@@ -2168,7 +2193,8 @@ pub fn strip_line_w(t: &Theme, line: u16) -> i32 {
+ /// so the page under it neither moves nor hides.
+ pub fn strip(c: &mut Canvas, t: &Theme, s: &Strip) -> Rect {
+     let r = Rect::new(0, 0, t.m.width, t.m.bar_h);
+-    c.fill(r, t.c.surface);
++    c.fill(r, t.c.bg);
++    c.hline(0, r.w, r.bottom() - 1, t.c.border);
+     let foot = r.bottom() - t.m.strip_line;
+     let inner = Rect::new(t.m.pad, 0, r.w - 2 * t.m.pad, foot);
+     let side = (t.m.slot_w - t.m.slot_icon) / 2;
+@@ -2186,18 +2212,16 @@ pub fn strip(c: &mut Canvas, t: &Theme, s: &Strip) -> Rect {
+         if text.is_empty() || x >= right {
+             return x;
+         }
+-        let w = t.f.small_bold.measure(text).min(right - x);
+-        text_in(c, t.f.small_bold, Rect::new(x, 0, w, inner.h), text, t.c.fg)
++        let text = label_case(text);
++        let w = t.f.small.measure(&text).min(right - x);
++        text_in(c, t.f.small, Rect::new(x, 0, w, inner.h), &text, t.c.muted)
+     };
+     x = words(c, x, s.before);
+     if !s.key.is_empty() {
+         let px = x + t.m.strip_gap;
+         if px + pills_w(t, s.key) <= right {
+-            // On the words' baseline, as `pills` centres its key's capitals.
+-            let cap = t.f.small_bold.cap();
+-            let face = t.m.pill_h - t.m.chip_lift - 1;
+-            let y = (inner.h + cap) / 2 - (face + cap) / 2;
+-            x = pills(c, t, px, y, s.key, Pill::Normal);
++            let y = (inner.h - t.m.pill_h) / 2;
++            x = keys_ink(c, t, px, y, s.key, t.c.fg);
+         }
+     }
+     if !s.after.is_empty() {
+@@ -2208,17 +2232,18 @@ pub fn strip(c: &mut Canvas, t: &Theme, s: &Strip) -> Rect {
+         c.fill(Rect::new(0, foot, r.w, t.m.strip_line), t.c.border);
+         let w = strip_line_w(t, line);
+         if w > 0 {
+-            c.fill(Rect::new(0, foot, w, t.m.strip_line), t.c.tone(s.tone));
++            c.fill(Rect::new(0, foot, w, t.m.strip_line), t.c.fg);
+         }
+     }
+     r
+ }
+ 
+-/// The volume or brightness level in the top bar's place.
++/// The volume or brightness level in the top bar's place: its word, a bar
++/// and the percent.
+ pub fn level_bar(c: &mut Canvas, t: &Theme, icon_name: &str, label: &str, level: u8) -> Rect {
+     let r = Rect::new(0, 0, t.m.width, t.m.bar_h);
+-    c.fill(r, t.c.surface);
+-    c.hline(0, r.w, r.bottom() - 1, t.c.accent);
++    c.fill(r, t.c.bg);
++    c.hline(0, r.w, r.bottom() - 1, t.c.border);
+     let inner = Rect::new(t.m.pad, 0, r.w - 2 * t.m.pad, r.h - 1);
+     let s = IconSize::Tiny as i32;
+     icon::draw(
+@@ -2227,33 +2252,46 @@ pub fn level_bar(c: &mut Canvas, t: &Theme, icon_name: &str, label: &str, level:
+         IconSize::Tiny,
+         inner.x,
+         (inner.h - s) / 2,
+-        t.c.accent,
++        t.c.muted,
+     );
+-    let lr = Rect::new(inner.x + s + 6, 0, t.f.small_bold.measure(label), inner.h);
+-    let lx = text_in(c, t.f.small_bold, lr, label, t.c.fg);
++    let label = label_case(label);
++    let lr = Rect::new(inner.x + s + 6, 0, t.f.small_bold.measure(&label), inner.h);
++    let lx = text_in(c, t.f.small_bold, lr, &label, t.c.fg);
+     let p = Percent::new(level);
+     let px = text_right(c, t.f.small, inner.right(), inner, p.as_str(), t.c.fg);
+     let bar = Rect::new(lx + 10, (inner.h - 4) / 2, px - 10 - lx - 10, 4);
+-    c.round_rect(bar, 2, t.c.border);
++    c.fill(bar, t.c.border);
+     let fill = bar.w * level.min(100) as i32 / 100;
+     if fill > 0 {
+-        c.round_rect(Rect::new(bar.x, bar.y, fill, bar.h), 2, t.c.accent);
++        c.fill(Rect::new(bar.x, bar.y, fill, bar.h), t.c.fg);
+     }
+     r
+ }
+ 
+ /// How wide [`tag`] draws `word`.
+ pub fn tag_w(t: &Theme, word: &str) -> i32 {
+-    t.f.small_bold.measure(word) + 8
++    t.f.small_bold.measure(&label_case(word)) + 8
++}
++
++/// A count or a word in reverse, right-aligned to `right`: "3", "new".
++/// Returns its left.
++pub fn tag(c: &mut Canvas, t: &Theme, right: i32, r: Rect, word: &str, _tone: Tone) -> i32 {
++    tag_ink(c, t, right, r, word, t.c.fg, t.c.bg)
+ }
+ 
+-/// A count or a word in a tone, right-aligned to `right`. Returns its left.
+-pub fn tag(c: &mut Canvas, t: &Theme, right: i32, r: Rect, word: &str, tone: Tone) -> i32 {
+-    let col = t.c.tone(tone);
++fn tag_ink(
++    c: &mut Canvas,
++    t: &Theme,
++    right: i32,
++    r: Rect,
++    word: &str,
++    fill: Color,
++    ink: Color,
++) -> i32 {
+     let w = tag_w(t, word);
+-    let tr = Rect::new(right - w, r.y + (r.h - 13) / 2, w, 13);
+-    raised(c, tr, t.m.radius_small, mix(t.c.bg, col, 60), t.m.chip_lift);
+-    text_centre(c, t.f.small_bold, tr, word, col);
++    let tr = Rect::new(right - w, r.y + (r.h - 14) / 2, w, 14);
++    c.fill(tr, fill);
++    text_centre(c, t.f.small_bold, tr, &label_case(word), ink);
+     tr.x
+ }
+ 
+@@ -2317,7 +2355,8 @@ pub fn header(c: &mut Canvas, t: &Theme, r: Rect, h: &Header) -> i32 {
+     if let Some((word, tone)) = h.tag {
+         right = tag(c, t, right, caps, word, tone) - t.m.header_end;
+     }
+-    f.draw_elided(c, tx, caps.bottom(), h.title, right - tx, t.c.fg);
++    let title = label_case(h.title);
++    f.draw_elided(c, tx, caps.bottom(), &title, right - tx, t.c.fg);
+     if !h.meta.is_empty() {
+         let line = t.f.small.line;
+         let mr = Rect::new(tx, top + block - line, r.right() - tx, line);
+@@ -2354,7 +2393,7 @@ pub struct Message<'a> {
+ /// row starts, if there are keys.
+ pub fn message(c: &mut Canvas, t: &Theme, area: Rect, m: &Message) -> Option<(i32, i32)> {
+     let (icon_name, text, note, keys) = (m.icon, m.text, m.note, m.keys);
+-    let ink = m.tone.map_or(t.c.muted, |k| t.c.tone(k));
++    let ink = t.c.muted;
+     // A note breaks at each `\n`, and wraps where a line is too long.
+     let w = area.w - 24;
+     let lines: Vec<String> = note
+@@ -2409,7 +2448,7 @@ pub fn progress(c: &mut Canvas, t: &Theme, r: Rect, label: &str, value: Option<u
+         t.c.fg,
+     );
+     let bar = Rect::new(r.x, line.bottom() + 3, r.w, t.m.progress_bar_h);
+-    progress_bar(c, t, bar, value, phase, t.c.accent);
++    progress_bar(c, t, bar, value, phase, t.c.fg);
+ }
+ 
+ /// The bar alone: filled to `value` percent, or with None a quarter-width
+@@ -2422,7 +2461,7 @@ pub fn progress_bar(
+     phase: u8,
+     fill: Color,
+ ) {
+-    let r = bar.h / 2;
++    let r = 0;
+     c.round_rect(bar, r, t.c.border);
+     let part = match value {
+         Some(v) => Rect::new(bar.x, bar.y, bar.w * v.min(100) as i32 / 100, bar.h),
+@@ -2464,7 +2503,7 @@ pub fn splash_bar(c: &mut Canvas, t: &Theme, bar: Rect, phase: Option<u8>) {
+     c.fill(bar, t.c.bg);
+     match phase {
+         Some(p) => progress_bar(c, t, bar, None, p, t.c.fg),
+-        None => c.round_rect(bar, bar.h / 2, t.c.border),
++        None => c.fill(bar, t.c.border),
+     }
+ }
+ 
+@@ -2479,19 +2518,20 @@ pub fn stepper(c: &mut Canvas, t: &Theme, r: Rect, steps: &[&str], current: usiz
+     for (i, name) in steps.iter().enumerate() {
+         let cx = r.x + step_w * i as i32 + step_w / 2;
+         if i + 1 < steps.len() {
+-            let col = if i < current { t.c.accent } else { t.c.border };
++            let col = if i < current { t.c.fg } else { t.c.border };
+             c.fill(Rect::new(cx + 8, line_y, step_w - 16, 1), col);
+         }
+-        let (x, y) = (cx as f32, line_y as f32 + 0.5);
+-        // Plain dots: an icon or a ring at this size is too small to read.
++        // Squares: filled once done, ringed for the current one.
++        let sq = |d: i32| Rect::new(cx - d / 2, line_y - d / 2, d, d);
+         let ink = if i < current {
+-            c.circle(x, y, 4.0, t.c.accent);
+-            t.c.accent
++            c.fill(sq(7), t.c.fg);
++            t.c.muted
+         } else if i == current {
+-            c.circle(x, y, 5.0, t.c.accent);
++            c.fill(sq(9), t.c.fg);
++            c.stroke_round_rect(sq(9).inset(-2), 0, t.c.fg);
+             t.c.fg
+         } else {
+-            c.circle(x, y, 4.0, t.c.border);
++            c.stroke_round_rect(sq(7), 0, t.c.border);
+             t.c.muted
+         };
+         let f = if i == current {
+@@ -2503,7 +2543,7 @@ pub fn stepper(c: &mut Canvas, t: &Theme, r: Rect, steps: &[&str], current: usiz
+             c,
+             f,
+             Rect::new(cx - step_w / 2, r.y + 12, step_w, 14),
+-            name,
++            &label_case(name),
+             ink,
+         );
+     }
+@@ -2516,21 +2556,22 @@ pub fn busy(c: &mut Canvas, t: &Theme, area: Rect, text: &str, phase: u8) {
+     let w = t.m.width - 88;
+     let h = card_h(t, 4);
+     let r = Rect::new((t.m.width - w) / 2, area.y + (area.h - h).max(0) / 2, w, h);
+-    let body = card(c, t, r, text, t.c.accent);
++    let body = card(c, t, r, text, t.c.fg);
+     let bar = Rect::new(body.x, body.y, body.w, 4);
+-    c.round_rect(bar, 2, t.c.border);
++    c.fill(bar, t.c.border);
+     let seg = bar.w / 4;
+     let x = bar.x + (bar.w - seg) * phase as i32 / 255;
+-    c.round_rect(Rect::new(x, bar.y, seg, bar.h), 2, t.c.accent);
++    c.fill(Rect::new(x, bar.y, seg, bar.h), t.c.fg);
+ }
+ 
+ /// A row that can't be used now: icon and label in `disabled`, and why on
+ /// its right.
+ pub fn disabled_row(c: &mut Canvas, t: &Theme, r: Rect, icon_name: &str, label: &str, why: &str) {
+     let ink = t.c.disabled();
+-    let x = icon_tile(c, t, r, icon_name, t.c.border, ink);
++    let x = icon_tile(c, t, r, icon_name, ink);
+     let wx = text_right(c, t.f.small, r.right() - 8, r, why, ink);
+-    text_in(c, t.f.body, Rect::new(x, r.y, wx - 8 - x, r.h), label, ink);
++    let label = label_case(label);
++    text_in(c, t.f.body, Rect::new(x, r.y, wx - 8 - x, r.h), &label, ink);
+ }
+ 
+ /// A row with a second line in Caption under its label, `app_row_h` high.
+@@ -2555,11 +2596,16 @@ pub fn note_row(
+     };
+     let right = r.right() - 8 - trailing_w(t, &row.trailing);
+     let f = if selected { t.f.body_bold } else { t.f.body };
+-    let col = if selected { t.c.fg } else { soft(t) };
++    let (col, muted) = if selected {
++        on_fill(t)
++    } else {
++        (soft(t), t.c.muted)
++    };
+     let (y1, y2) = two_lines(t, r, f);
+     let slide = slide.filter(|_| selected);
+-    label_at(c, t, f, (x, y1, right - x), row.label, col, slide);
+-    t.f.small.draw_elided(c, x, y2, note, right - x, t.c.muted);
++    let text = label_case(row.label);
++    label_at(c, t, f, (x, y1, right - x), &text, col, slide);
++    t.f.small.draw_elided(c, x, y2, note, right - x, muted);
+ }
+ 
+ /// About how wide a row's right side draws, so a second line stops short.
+@@ -2567,10 +2613,10 @@ fn trailing_w(t: &Theme, tr: &Trailing) -> i32 {
+     match tr {
+         Trailing::None => 0,
+         Trailing::Value(v) => t.f.small.measure(v) + 8,
+-        Trailing::Armed => t.f.small_bold.measure(PRESS_AGAIN) + 8,
++        Trailing::Armed => t.f.small_bold.measure("press again") + 8,
+         Trailing::ValueChevron(v) => t.f.small.measure(v) + 8 + 17,
+         Trailing::Chevron => 17,
+-        Trailing::Toggle(_) => 30,
++        Trailing::Toggle(_) => 18,
+         Trailing::Choice(v) => t.f.small.measure(v) + 28,
+         Trailing::Level(_) => 110,
+         Trailing::Signal { secure, .. } => 18 + if *secure { 18 } else { 0 },
+@@ -2877,7 +2923,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn a_pressed_chip_only_changes_its_bar() {
++    fn a_pressed_chip_only_changes_the_bar() {
+         let pairs = [
+             (Look::Normal, Look::Pressed),
+             (Look::Main, Look::MainPressed),
+@@ -2885,8 +2931,7 @@ mod tests {
+         ];
+         for p in PALETTES {
+             let t = Theme::new(*p);
+-            let top = t.m.height - t.m.chip_foot - t.m.chip_h;
+-            let bar_top = top + t.m.chip_h + t.m.chip_foot - 2;
++            let bar_top = hint_rect(&t).y;
+             for (icon, word) in [("search", "Find"), ("aperture", "")] {
+                 for (up, down) in pairs {
+                     let draw = |look| {
+@@ -2990,7 +3035,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn charging_draws_a_bolt_inside_the_battery_and_moves_nothing() {
++    fn charging_draws_a_bolt_before_the_percent_and_moves_nothing() {
+         let bolt = BOLT.iter().filter(|&&a| a != 0).count();
+         for p in PALETTES {
+             let t = Theme::new(*p);
+@@ -2999,16 +3044,13 @@ mod tests {
+             for percent in [15, 50, 100] {
+                 let (on, off) = (bar(&t, percent, true), bar(&t, percent, false));
+                 let ink = |c: &Canvas| c.pixels().iter().filter(|&&px| px == t.c.fg).count();
+-                // Above 20% the fill itself is fg until charging turns it accent.
+-                if percent <= 20 {
+-                    assert_eq!(ink(&on), ink(&off) + bolt, "{} {percent}%", p.name);
+-                }
++                assert_eq!(ink(&on), ink(&off) + bolt, "{} {percent}%", p.name);
+                 let changed: Vec<i32> = (0..on.pixels().len())
+                     .filter(|&i| on.pixels()[i] != off.pixels()[i])
+                     .map(|i| i as i32 % t.m.width)
+                     .collect();
+                 let span = changed.iter().max().unwrap() - changed.iter().min().unwrap();
+-                assert!(span < BATTERY_W, "{} {percent}%: {span}", p.name);
++                assert!(span < BOLT_W + 2, "{} {percent}%: {span}", p.name);
+             }
+         }
+     }
+-- 
+2.56.1
+

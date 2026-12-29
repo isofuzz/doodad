@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:31:32 -0800
+Subject: [PATCH] doodad: the mark on boot and bye, their words a size up;
+ firmware splash too
+
+LOGO is doodad's mark now (the desktop bar and the splash bake follow).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-shell/src/splash.rs              |  55 ++++++++++++------
+ crates/gh0st-ui/build.rs                      |   2 +-
+ crates/gh0st-ui/src/widgets.rs                |   2 +-
+ .../root/usr/lib/gh0st/boot/gh0st-splash.bin  | Bin 110635 -> 110635 bytes
+ 4 files changed, 38 insertions(+), 21 deletions(-)
+
+diff --git a/crates/gh0st-shell/src/splash.rs b/crates/gh0st-shell/src/splash.rs
+index dccbf00..49f64c1 100644
+--- a/crates/gh0st-shell/src/splash.rs
++++ b/crates/gh0st-shell/src/splash.rs
+@@ -1,18 +1,30 @@
+-//! The name alone on black, with one quiet line under it: the boot splash
+-//! (`gh0st boot`, and the firmware's copy of its first frame) and the bye
+-//! screens share it, so the device starts and stops in one place. No mark:
+-//! the device is doodad, said in plain text.
++//! doodad's mark on black, its name under it, and one quiet line: the boot
++//! splash (`gh0st boot`, and the firmware's copy of its first frame) and the
++//! bye screens share it, so the device starts and stops in one place.
+ 
+ use gh0st_ui::Canvas;
+ use gh0st_ui::font::Font;
+ use gh0st_ui::geom::Rect;
++use gh0st_ui::icon::{self, IconSize};
+ use gh0st_ui::theme::{self, Theme};
+-use gh0st_ui::widgets;
++use gh0st_ui::widgets::{self, LOGO};
+ 
+ /// The OS's name, then the line under it.
+ pub const NAME: &str = "doodad";
++/// The name, and what's happening on the bye screens: the body's bold, a
++/// size up from the mono the rest of the shell's chrome uses, since they're
++/// alone on the screen.
++fn big(t: &Theme) -> Font {
++    t.f.body_bold
++}
++/// The dim note under it on the bye screens.
++fn note(t: &Theme) -> Font {
++    t.f.small
++}
++/// The mark's ink to the first line of text.
++const MARK_GAP: i32 = 14;
+ /// One text line to the next, baseline to baseline.
+-const LINE_GAP: i32 = 16;
++const LINE_GAP: i32 = 20;
+ /// The name to the progress line.
+ const BAR_GAP: i32 = 12;
+ const BAR_W: i32 = 72;
+@@ -30,11 +42,17 @@ pub fn theme() -> Theme {
+     Theme::new(p)
+ }
+ 
+-/// Clears the screen for a block `h` px tall, centred. Returns its top.
+-fn clear(c: &mut Canvas, t: &Theme, h: i32) -> i32 {
++/// Clears the screen and draws the mark centred with `below` px under it.
++/// Returns the y of the first row under the gap.
++fn mark(c: &mut Canvas, t: &Theme, below: i32) -> i32 {
++    let s = IconSize::Splash as i32;
++    let (top, bottom) = icon::icon(LOGO, IconSize::Splash).map_or((0, s - 1), |m| m.ink_rows());
++    let ink = bottom - top + 1;
++    let y = (c.height() - (ink + MARK_GAP + below)) / 2 - top;
+     let all = c.bounds();
+     c.fill(all, t.c.bg);
+-    (c.height() - h) / 2
++    icon::draw(c, LOGO, IconSize::Splash, (c.width() - s) / 2, y, t.c.fg);
++    y + bottom + 1 + MARK_GAP
+ }
+ 
+ /// One centred line of mono text with its top at `y`. Returns the next
+@@ -45,13 +63,13 @@ fn line(c: &mut Canvas, t: &Theme, f: Font, y: i32, s: &str, ink: gh0st_ui::Colo
+     y + LINE_GAP
+ }
+ 
+-/// The boot splash, the whole screen: the mark, its name, and a thin line
++/// The boot splash, the whole screen: the mark, the name, and a thin line
+ /// under them. With a phase a short segment runs along the line; without
+ /// it the line rests empty. Returns the line, the only part that changes
+ /// between frames.
+ pub fn draw(c: &mut Canvas, t: &Theme, phase: Option<u8>) -> Rect {
+-    let f = t.f.mono;
+-    let y = clear(c, t, f.cap() + BAR_GAP + 1);
++    let f = big(t);
++    let y = mark(c, t, f.cap() + BAR_GAP + 1);
+     line(c, t, f, y, NAME, t.c.fg);
+     let bar = Rect::new((t.m.width - BAR_W) / 2, y + f.cap() + BAR_GAP, BAR_W, 1);
+     progress(c, t, bar, phase);
+@@ -67,19 +85,18 @@ pub fn progress(c: &mut Canvas, t: &Theme, bar: Rect, phase: Option<u8>) {
+     }
+ }
+ 
+-/// The last frame while the system goes down: what happens, and a dim
+-/// note under it when there is one. In the boot's colours on `t`'s
++/// The last frame while the system goes down: the mark, what happens, and
++/// a dim note under it when there is one. In the boot's colours on `t`'s
+ /// screen, so the device stops as it starts.
+ pub fn bye(c: &mut Canvas, t: &Theme, what: &str, note: &str) {
+     let mut b = theme();
+     b.m = t.m;
+     let t = &b;
+-    let f = t.f.mono;
+-    let h = f.cap() + if note.is_empty() { 0 } else { LINE_GAP };
+-    let y = clear(c, t, h);
+-    let y = line(c, t, t.f.mono_bold, y, what, t.c.fg);
++    let below = big(t).cap() + if note.is_empty() { 0 } else { LINE_GAP };
++    let y = mark(c, t, below);
++    let y = line(c, t, big(t), y, what, t.c.fg);
+     if !note.is_empty() {
+-        line(c, t, f, y, note, t.c.muted);
++        line(c, t, self::note(t), y, note, t.c.muted);
+     }
+ }
+ 
+diff --git a/crates/gh0st-ui/build.rs b/crates/gh0st-ui/build.rs
+index 0b0c4cd..bc62723 100644
+--- a/crates/gh0st-ui/build.rs
++++ b/crates/gh0st-ui/build.rs
+@@ -251,7 +251,7 @@ const fn face(
+ const ICON_SIZES: &[(u32, f32)] = &[(12, 1.2), (14, 1.2), (16, 1.2), (26, 2.0), (36, 2.6)];
+ 
+ /// The mark alone on the boot splash. Every other icon skips it.
+-const SPLASH_ICON: &str = "gh0st-components";
++const SPLASH_ICON: &str = "doodad";
+ const SPLASH_SIZE: (u32, f32) = (60, 4.2);
+ 
+ /// Icons this size and under sit beside Terminus, so they are drawn near
+diff --git a/crates/gh0st-ui/src/widgets.rs b/crates/gh0st-ui/src/widgets.rs
+index a21244c..f9c94a3 100644
+--- a/crates/gh0st-ui/src/widgets.rs
++++ b/crates/gh0st-ui/src/widgets.rs
+@@ -90,7 +90,7 @@ pub struct Status<'a> {
+ pub const BACK_ICON: &str = "arrow-left";
+ 
+ /// The shell's mark, where pt35 has its skull.
+-pub const LOGO: &str = "gh0st-components";
++pub const LOGO: &str = "doodad";
+ 
+ /// What the top bar's first slot shows when the screen names no icon of
+ /// its own (home, the lock, an app without one). It is the home slot too:
+diff --git a/os/packages/gh0st-panel-modules/root/usr/lib/gh0st/boot/gh0st-splash.bin b/os/packages/gh0st-panel-modules/root/usr/lib/gh0st/boot/gh0st-splash.bin
+index 2ffecee2064f8a7ca8c5f4a0c2da9a610c9269d2..08a5d4664ac9fefe10bac962a950bbda25bd1166 100644
+GIT binary patch
+literal 110635
+zcmeI5Pm3Hy7>9c{u1un^D@u&FRZnZgg9#o4(IhUIpqOOMA%{KeF&{t>g5Y8Cl#k#c
+zg1O}A#e)RIKQ~DNdJ6<4A7GC;>eO^9+cWcawtBjL-PPUC2CSZU-uhM5(~mO_IGgQ@
+zpPt$NWaG^CXPNsMjkYhI-*|Cyb?oR1<JU%`(MMl>JsO>V_uR&KQd~Lmd3N*LQMNwm
+z%wAd_eY281w=x}G`CvLczmom(_w@Od?ENc~ww3I?o0H-B?8nvB?9{1g<)<$v!;$RQ
+z(SOs2zr8#ie&3i5Kff^@{&0_uWcPpgelo6Q|J+|ac67Y@&c|D8uO2_?V%D;MpVZE6
+ztsT#6qwMv`GppHKlkI&ty*in_nf*Drx-xp(9gm;51lF_B7o)h5q&WhB6?p(yz={Zn
+zVlfu5A_AgVj0LQSfG8GY0V^UPip5yKiU^2eF&3~Q0-{)q1+0jGC>CP@D<U9@#aO_K
+z2#8`a7O)}$qF9UttcZXp7GnV`A|Q&zSip)1h+;7oup$DYSd0a%h=3>-V*x87Ad1CU
+zz={ZnVlfu5A_AgVj0LQSfG8GY0V^UPip5yKiU^2eF&3~Q0-{)q1+0jGC>CP@D<U9@
+z#aO_K2#8`a7O)}$qF9UttcZXp7GnV`A|Q&zSip)1h+;7oup$DYSd0a%h=3>-V*x87
+zAd1CUz={ZnVlfu5A_AgVj2!~l%eVJ;_IEDd7M-=xSd10nZUn6J(ESmeA<5WAz$STe
+z@uq5l9ioY$_oEir&_#yWXM)AV`YM=U>&Ff!p-e)+iW~rJ3D`0d=iAFZ)Btv#RHVm)
+z0~=~$XkXcV7#!F#5V7mM0UK&qXkT5>y#ZSnMC|#=gAFw-v@bTmvb^NMmTf%sdTU@q
+z4GZl{4RmW@Qv(ruKheR48W!3Y`@l`*MF-o|##3J>7;LCvp?#@?sk^^muyq$2(tIb^
+z6s)^A?BJMq7@^tcF?N>6GarS@Rms?AuE>)M1Tc1jq>72IcY&f&0IUHeMyW?&$Gdy$
+z4<C5@>W&W|?5&S?mq*+qu**YG%uF8ac=yiZy7tY_zw@|`i($7Rd9Y!}NUy6kuzTzC
+z9>sXPx1I{(*1)C$K(&wPVB@_n7Y%;+Km|aR8y&1_qg~4l2J8LV+=_9;%`Kl7BQ3>@
+zV6Z7}KGi)rX{KP^MXXKs-NaB%7#m7z(pN>AV6as}E9|wmt-)Y>OQ52OAsn29(O+Xj
+z79K)RuZ@lU@>M0T*I?WHH=~natC$l4H+G&|vy)&$V71+o6j;lg{97shnZw4}ujKpg
+zHXtVjwhaKPH5&nInd57rV-bL#Q>>+S-3Zv!4&B6lYJs)P@wL#gct}5|SnKL_EwEiZ
+zbQAkF!CL0{TIg8Zyq{C7_5Ioe+xJ7qJf9_vt4+bWi^CQx3kaEeSau(u$Jmm)T1O-|
+z*EH4&Em@y(34y^GYe{3(EM8WhRdaI(2i5|nsPzV{WsX&|AX<G^&6-<Q>kZhl1GZI9
+z9;{`KRkHwEeOAqyTep@x*t!R7Ykq5BEpx1z1;*;LYS!GQYOR57>VR#n6CJE&j#aY`
+zZ1q_+Yi??_=wMSjU|ahM25XsP)vSY9eOAqy+tpey*sdP1jeR?5reNJgaRZ??S$$Tm
+zm_3whjID5|EorQpi!{Mn%~q|#o(9)yf*l$KOB$<Yak2Vb&3uiu0;p9Z&}(DMZ1VMx
+zv53?67i(qLy#`x$=qBo&1Z$b&YoTKiuAft^)xGW{*t&;qVt!I!EpvP=bSy&ibBeX5
+zu9E`W)S;VLrxCE0IbHofwL@=8BVa=})2F^#U@a5tz=@q#XD@Z<)&g61@jlNt!NxWx
+zc3u~5hzYg}8&74AWzy6FTNawiq1)U?EwF8FT)lQ(X-u$nL)C}wLcR&M3mac{kFljG
+z%NrcnWp7B;dA$Ma%}M3=g7pS$Rio7X$%F0c?@CM_tlBJ9ersU){jsWB+VkA##&-30
+zYRA6M(ZR;vU{~`hfKBV~8Au&?1+b|fC9VAdR&+lA3s?~WQ7py+RzyG)i?M(e5fH^<
+zEMP?hM6nnPSP=nHEXD#>L_idav49m35XE9FU_}H(u^0<j5dl#w#sXGEKopCyfE5uC
+z#bPXAMFd2#7z<bt0Z}Z*b_cBc{z~=ThRh1-slKvi2F7Z*+P~Y-UTZmDLS}{Z*n3L1
+zim{RJ&DrtUvHN@Nr(lb(iLN~RGhgvji?c3VoBc+h)iayg_eU5TbcfxG)&5TYWxjku
+zUMaqa%~qa*&CA89cdz=^6OW2v#h##D4YKJe*dd<&)@f(q*>SFrBj74`uU@$3Dz{FT
+zS7v8jzqh}0=ka*gjrj}Yt<z6lV`m$O2s!qddugoq#=Se|2KljC<p8#y@5h6jgPz%|
+zUV@!HVmpsI1$NPw<tkbB-Cu5I{>On|%&B`jIt8}wVVj(v1lUDimaDk;@*9^nw>G!@
+zd_NYQYzA)<V4FE=v#UtKx{nh1hYN3x9}f&#tc1*3>}eL;;j2l(9=?2kJC*`_<C62t
+zzq2|x`DYIIxn+On`aQd{I4e)dKj-BCy}8)aRrE`N?doBh-1i*V{8Mx8O}>r%+WG0X
+zwOE;-b>fk8(Y-^vf9CV%dwg17$2qWlJ!bRg0<4HRU;!&4Ad1CUz={ZnVlfu5A_AgV
+zj0LQSfG8GY0V^UPip5yKiU^2eF&3~Q0-{)q1+0jGC>CP@D<U9@#aO_K2#8`a7O)}$
+zqF9UttcZXp7GnV`A|Q&zSip)1h+;7oup$DYSd0a%h=3>-V*x87Ad1CUz={ZnVlfu5
+zA_AgVj0LQSfG8GY0V^UPip5yKiU^2eF&3~Q0-{)q1+0jGC>CP@D<U9@#aO_K2#8`a
+z7O)}$qF9UttcZXp7GnV`A|Q&zSip)1h+;7oup$DYSd0a%h=3>-V*x87Ad1CUz={Zn
+zVlfu5A_AgVj0LQSfG8GY0V^UPip5yKiU^2eF&3~Q0-{)q1+0jGC>CP@D<U9@#aO_K
+z2#8`a7O)}$qF9UttcZXp7GnV`A|Q&zSip)1h+;7oup$DYSd0a%h=3?|J<CSf=Kn0D
+B;C%o9
+
+delta 695
+zcmZ4efNk{ywhdKDlNirz{=mW&J9%QA)?~*LnavaHm>4H9vH%4w8G!-{lRvQVBT480
+zCAb+U8|-HB%FcZs%K!%NV?hwYW?;bNp{sP_K<ER>Z59-?V)DCpd(LGB2CqzrN$+E;
+z&oeMopU1{SRoN4moy)+W=?YN^lLL7O=vE;nKbXs4Cc*3m(fH&*@*Ig0k5Tmj%?$#Y
+z`-+ilbN7A+xpB^A40Ef1<{ko>tLchx8$K7}R|zo%=-x#@b7wL7fozO=4YPO7<$JfY
+zb0ML{z<|y}R{1`5&SfW#r6v%Uz)S&}dkSc738P<jZciWs0|<kFS7uM3S0;pw&O=q%
+f69|c6h+3H3#E&0<#&*R*5+;mZA<M$R$e;-T_p#a)
+
+-- 
+2.56.1
+

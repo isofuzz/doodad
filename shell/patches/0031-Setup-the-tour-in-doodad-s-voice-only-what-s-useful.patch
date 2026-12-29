@@ -1,0 +1,538 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:15:19 -0800
+Subject: [PATCH] Setup: the tour in doodad's voice, only what's useful
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../gh0st-settings/examples/setup_mockups.rs  |  51 +++--
+ crates/gh0st-settings/src/setup/tour.rs       | 188 ++++++++----------
+ crates/gh0st-settings/tests/setup_sim.rs      |  20 +-
+ 3 files changed, 117 insertions(+), 142 deletions(-)
+
+diff --git a/crates/gh0st-settings/examples/setup_mockups.rs b/crates/gh0st-settings/examples/setup_mockups.rs
+index 3c0a3cb..e950c74 100644
+--- a/crates/gh0st-settings/examples/setup_mockups.rs
++++ b/crates/gh0st-settings/examples/setup_mockups.rs
+@@ -207,7 +207,7 @@ fn secret<'a>(label: &'a str, text: &'a str, error: Option<&'a str>) -> Field<'a
+ 
+ // ---------------------------------------------------------------- steps
+ 
+-// The notice, the welcome and the training are the real pages, drawn by
++// The welcome and the training are the real pages, drawn by
+ // the SDK as on the device: they can't drift from the code.
+ 
+ /// `first`: the step setup opens on. The rest stand over a step before
+@@ -574,40 +574,37 @@ fn every_step_keeps_the_design_rules() {
+ }
+ 
+ const SCREENS: &[Screen] = &[
+-    ("00-notice", "beta, first of all", |t| {
+-        real(tour::Notice, true, "", 0, t)
+-    }),
+-    ("01-welcome", "Enter trains, 6 skips to settings", |t| {
+-        real(tour::Welcome::new(answers()), true, "", 0, t)
+-    }),
+-    ("02-opsec", "swear in: type opsec", |t| {
+-        lesson(0, "type ops", t)
+-    }),
+-    ("03-sworn", "passed", |t| lesson(0, "type opsec", t)),
+-    ("04-caps", "now mean it: caps lock", |t| {
+-        lesson(1, "type OPS", t)
++    (
++        "01-welcome",
++        "Enter starts the tour, 6 skips to settings",
++        |t| real(tour::Welcome::new(answers()), true, "", 0, t),
++    ),
++    ("02-typing", "type a word", |t| lesson(0, "type hel", t)),
++    ("03-typed", "passed", |t| lesson(0, "type hello", t)),
++    ("04-caps", "caps lock: Shift twice", |t| {
++        lesson(1, "type HEL", t)
+     }),
+-    ("05-typo", "a wrong letter", |t| lesson(1, "type OPX", t)),
+-    ("06-sobriety", "walk the dot to the ring", |t| {
+-        lesson(2, "c", t)
++    ("05-typo", "a wrong key", |t| lesson(1, "type HEX", t)),
++    ("06-symbols", "Sym for @", |t| lesson(2, "type me", t)),
++    ("07-arrows", "walk the dot to the ring", |t| {
++        lesson(3, "c", t)
+     }),
+-    ("07-sober", "three moves: sober", |t| {
+-        lesson(2, "c\nc\nx\nenter", t)
++    ("08-arrived", "on the ring, Enter", |t| {
++        lesson(3, "c\nc\nx\nenter", t)
+     }),
+-    ("08-email", "a fake email, Sym for @", |t| {
+-        lesson(3, "type no", t)
++    ("09-bars", "the bars, 7 says Try", |t| lesson(4, "", t)),
++    ("10-tried", "7 pressed", |t| lesson(4, "7", t)),
++    ("11-rows", "a switch, a choice, a page", |t| {
++        lesson(5, "", t)
+     }),
+-    ("09-dont", "the chip on 7 says Don't", |t| lesson(4, "", t)),
+-    ("10-pressed", "everyone presses it", |t| lesson(4, "7", t)),
+-    ("11-hat", "a switch and a choice", |t| lesson(5, "", t)),
+-    ("12-unreadable", "hat on, paranoia max", |t| {
++    ("12-rows-set", "switch on, size large", |t| {
+         lesson(5, "7\nf\nenter", t)
+     }),
+-    ("13-menu", "secret menu on 8", |t| lesson(6, "", t)),
++    ("13-menu", "the menu on 8", |t| lesson(6, "", t)),
+     ("14-menu-open", "setup's menu, no Close app", |t| {
+         lesson(6, "8", t)
+     }),
+-    ("15-boom", "hold 7 to self-destruct", |t| {
++    ("15-hold", "hold 7 to erase", |t| {
+         let label = format!("Training 8 of {}", tour::LESSONS);
+         real(
+             tour::Lesson::new(7, &label, answers()),
+@@ -617,7 +614,7 @@ const SCREENS: &[Screen] = &[
+             t,
+         )
+     }),
+-    ("16-graduation", "the reward: Phantom", |t| lesson(8, "", t)),
++    ("16-done", "Phantom unlocked", |t| lesson(8, "", t)),
+     ("17-country", "a letter jumps", country),
+     ("18-time-zone", "Enter picks", time_zone),
+     ("19-privacy", "Enter flips, 6 Done goes on", |t| {
+diff --git a/crates/gh0st-settings/src/setup/tour.rs b/crates/gh0st-settings/src/setup/tour.rs
+index e6cc29e..ea33339 100644
+--- a/crates/gh0st-settings/src/setup/tour.rs
++++ b/crates/gh0st-settings/src/setup/tour.rs
+@@ -1,7 +1,6 @@
+ //! The notice, the welcome and the training: the keyboard, then the design
+-//! system, tried on the real chips, rows, menu and help, with a joke a
+-//! lesson. Each passes on the keys it asks for. The last screen hands out
+-//! the reward, the Phantom palette.
++//! system, tried on the real chips, rows, menu and help. Each lesson passes
++//! on the keys it asks for. The last screen unlocks the Phantom palette.
+ 
+ use super::Shared;
+ use gh0st_app::prelude::*;
+@@ -12,27 +11,25 @@ use gh0st_ui::widgets;
+ /// Shown first while builds are a test release. False drops the screen.
+ pub const PRERELEASE: bool = false;
+ 
+-/// The training's screens: eight lessons, then the reward.
++/// The training's screens: eight lessons, then the done screen.
+ pub const LESSONS: usize = 9;
+ const TITLES: [&str; LESSONS] = [
+-    "Typing",
+-    "Caps lock",
+-    "Moving",
+-    "Symbols",
+-    "The bars",
+-    "Rows",
+-    "Menu and help",
+-    "Taking care",
+-    "Graduation",
++    "typing",
++    "caps lock",
++    "symbols",
++    "arrows",
++    "the bars",
++    "rows",
++    "menu and help",
++    "hold to erase",
++    "done",
+ ];
+-/// The moving lesson's board, where the dot starts, and the ring.
++/// The arrows lesson's board, where the dot starts, and the ring.
+ const BOARD: (i32, i32) = (5, 4);
+ const START: (i32, i32) = (1, 1);
+ const RING: (i32, i32) = (3, 2);
+-/// The fewest moves from the start to the ring: a sober walk.
+-const SOBER: u32 = 3;
+-const PARANOIA: [&str; 3] = ["Low", "Healthy", "Max"];
+-/// The rows lesson's rows: the hat, the paranoia and the secrets.
++const SIZES: [&str; 3] = ["Small", "Medium", "Large"];
++/// The rows lesson's rows: a switch, a choice and a page.
+ const ROWS: usize = 3;
+ /// How long the pass line shows before the next lesson.
+ const PASS_MS: u64 = 1100;
+@@ -42,14 +39,14 @@ const PALETTE: &str = gh0st_core::config::key::PALETTE;
+ 
+ const NEXT_LESSON: u32 = 901;
+ const SKIP_TOUR: u32 = 902;
+-const BOOM: u32 = 903;
++const ERASE: u32 = 903;
+ 
+ /// Before anything: what this build is.
+ pub struct Notice;
+ 
+ impl Page for Notice {
+     fn title(&self) -> &str {
+-        "Before you start"
++        "test build"
+     }
+ 
+     fn icon(&self) -> &str {
+@@ -75,8 +72,8 @@ impl Page for Notice {
+         ui.notice(
+             "triangle-alert",
+             Some(Tone::Warning),
+-            "A beta test build",
+-            "It can still break,\nand the SDK may change.",
++            "Test build",
++            "Things can still break.",
+             &[("Enter", "go on")],
+         );
+     }
+@@ -94,7 +91,7 @@ impl Welcome {
+ 
+ impl Page for Welcome {
+     fn title(&self) -> &str {
+-        "Welcome"
++        "welcome"
+     }
+ 
+     fn context(&self) -> Option<&str> {
+@@ -125,8 +122,8 @@ impl Page for Welcome {
+             "",
+             Some(Tone::Info),
+             "Welcome to doodad",
+-            "We know nothing about you.\nLet's keep it that way.",
+-            &[("Enter", "take the training")],
++            "First a short tour of the keys,\nthen a few settings.",
++            &[("Enter", "start the tour")],
+         );
+     }
+ }
+@@ -138,18 +135,17 @@ pub struct Lesson {
+     passed: bool,
+     /// The typing lessons: what is typed so far.
+     typed: String,
+-    /// Moving: the dot, and how many moves it took.
++    /// Arrows: the dot.
+     dot: (i32, i32),
+-    moves: u32,
+-    /// Rows: the selection, the hat and the paranoia.
++    /// Rows: the selection, the switch and the size.
+     rows: List,
+-    hat: bool,
+-    paranoia: usize,
++    switch: bool,
++    size: usize,
+ }
+ 
+ impl Lesson {
+     pub fn new(n: usize, label: &str, a: Shared) -> Lesson {
+-        // Paranoia first: the choice is what the lesson is about.
++        // The choice first: stepping it is what the lesson is about.
+         let mut rows = List::stopping();
+         rows.set_len(ROWS);
+         rows.select(1);
+@@ -160,24 +156,23 @@ impl Lesson {
+             passed: false,
+             typed: String::new(),
+             dot: START,
+-            moves: 0,
+             rows,
+-            hat: false,
+-            paranoia: 1,
++            switch: false,
++            size: 1,
+         }
+     }
+ 
+     /// The text a typing lesson asks for.
+     fn word(&self) -> Option<&'static str> {
+         match self.n {
+-            0 => Some("opsec"),
+-            1 => Some("OPSEC"),
+-            3 => Some(FAKE_EMAIL),
++            0 => Some("hello"),
++            1 => Some("HELLO"),
++            2 => Some(SYMBOLS),
+             _ => None,
+         }
+     }
+ 
+-    /// The key of this lesson's Skip chip, or the reward's Later.
++    /// The key of this lesson's Skip chip, or the done screen's Later.
+     fn skip_key(&self) -> u8 {
+         match self.n {
+             4 | 7 => 5,
+@@ -206,55 +201,41 @@ impl Lesson {
+             Key::Char(c) if word[self.typed.len()..].starts_with(c) => {
+                 self.typed.push(c);
+                 if self.typed == word {
+-                    let said = match self.n {
+-                        0 => "Sworn in. We believe you. Mostly.",
+-                        1 => "The neighbours heard. Fine.",
+-                        _ => "Perfect. We'll never write.",
+-                    };
+-                    self.pass(said, cx);
++                    self.pass("Good.", cx);
+                 }
+             }
+-            Key::Char(_) => cx.toast("Typo. The van outside saw that."),
++            Key::Char(_) => cx.toast("Wrong key. Try again."),
+             _ => {}
+         }
+     }
+ 
+     fn move_key(&mut self, key: Key, cx: &mut Cx) {
+         let (x, y) = self.dot;
+-        let to = match key {
++        self.dot = match key {
+             Key::Up => (x, (y - 1).max(0)),
+             Key::Down => (x, (y + 1).min(BOARD.1 - 1)),
+             Key::Left => ((x - 1).max(0), y),
+             Key::Right => ((x + 1).min(BOARD.0 - 1), y),
+-            Key::Enter if self.dot == RING => {
+-                let said = if self.moves <= SOBER {
+-                    "Sober. Suspiciously sober."
+-                } else {
+-                    "Zigzag. We'll call it evasive driving."
+-                };
+-                return self.pass(said, cx);
+-            }
++            Key::Enter if self.dot == RING => return self.pass("Good.", cx),
+             _ => return,
+         };
+-        self.moves += 1;
+-        self.dot = to;
+     }
+ 
+     fn row_key(&mut self, key: Key, cx: &mut Cx) {
+-        let n = PARANOIA.len() as i32;
++        let n = SIZES.len() as i32;
+         let step = |p: usize, d: i32| (p as i32 + d).clamp(0, n - 1) as usize;
+         let on_choice = self.rows.selected() == 1;
+         match (self.rows.key(key), key) {
+-            (Some(Action::Open(0)), _) => self.hat = !self.hat,
+-            (Some(Action::Open(2)), _) => cx.toast("Nice try."),
+-            (Some(Action::Open(1)), _) => self.paranoia = step(self.paranoia, 1),
+-            (Some(Action::Change(1, d)), _) => self.paranoia = step(self.paranoia, d),
+-            (_, Key::Soft(7)) if on_choice => self.paranoia = step(self.paranoia, 1),
+-            (_, Key::Soft(5)) if on_choice => self.paranoia = step(self.paranoia, -1),
++            (Some(Action::Open(0)), _) => self.switch = !self.switch,
++            (Some(Action::Open(2)), _) => cx.toast("A row with an arrow opens a page."),
++            (Some(Action::Open(1)), _) => self.size = step(self.size, 1),
++            (Some(Action::Change(1, d)), _) => self.size = step(self.size, d),
++            (_, Key::Soft(7)) if on_choice => self.size = step(self.size, 1),
++            (_, Key::Soft(5)) if on_choice => self.size = step(self.size, -1),
+             _ => {}
+         }
+-        if self.hat && self.paranoia == PARANOIA.len() - 1 {
+-            self.pass("Fashionable and unreadable.", cx);
++        if self.switch && self.size == SIZES.len() - 1 {
++            self.pass("Good.", cx);
+         }
+     }
+ }
+@@ -280,23 +261,21 @@ impl Page for Lesson {
+         let skip = Chip::new("skip-forward", "Skip");
+         let bars = Bars::top();
+         match self.n {
+-            0 | 1 | 3 => bars.hints([("Esc", "back"), ("Tab", "skip")]),
+-            4 => bars
+-                .chip(5, skip)
+-                .chip(7, Chip::new("triangle-alert", "Don't")),
++            0..=2 => bars.hints([("Esc", "back"), ("Tab", "skip")]),
++            4 => bars.chip(5, skip).chip(7, Chip::new("check", "Try")),
+             5 if self.rows.selected() == 1 => bars
+                 .chip(5, Chip::new("chevron-left", "Prev"))
+                 .chip(6, skip)
+                 .chip(7, Chip::new("chevron-right", "Next")),
+             7 => bars
+                 .chip(5, skip)
+-                .chip(7, Chip::new("", "Boom").danger().hold().runs(BOOM)),
++                .chip(7, Chip::new("", "Erase").danger().hold().runs(ERASE)),
+             8 => bars.chip(6, Chip::new("clock", "Later")),
+             _ => bars.chip(6, skip),
+         }
+     }
+ 
+-    /// The reward screen marks the training done: Phantom is earned.
++    /// The done screen marks the training done: Phantom is unlocked.
+     fn start(&mut self, cx: &mut Cx) {
+         if self.n == 8 {
+             cx.settings().set_bool(TOUR_DONE, true);
+@@ -311,9 +290,9 @@ impl Page for Lesson {
+             return cx.done();
+         }
+         match self.n {
+-            0 | 1 | 3 => self.type_key(key, cx),
+-            2 => self.move_key(key, cx),
+-            4 if key == Key::Soft(7) => self.pass("You pressed it. Of course you did.", cx),
++            0..=2 => self.type_key(key, cx),
++            3 => self.move_key(key, cx),
++            4 if key == Key::Soft(7) => self.pass("Good.", cx),
+             5 => self.row_key(key, cx),
+             8 if key == Key::Enter => {
+                 cx.settings().set_str(PALETTE, "Phantom");
+@@ -339,8 +318,8 @@ impl Page for Lesson {
+ 
+     fn command(&mut self, id: u32, _: gh0st_app::Step, cx: &mut Cx) {
+         match id {
+-            NEXT_LESSON => self.pass("It was never secret. Act surprised.", cx),
+-            BOOM => self.pass("Boom. Nothing happened. Breathe.", cx),
++            NEXT_LESSON => self.pass("Good.", cx),
++            ERASE => self.pass("Good. Nothing was erased.", cx),
+             SKIP_TOUR => {
+                 self.a.borrow_mut().tour = false;
+                 cx.done();
+@@ -354,38 +333,37 @@ impl Page for Lesson {
+             return ui.notice(
+                 "",
+                 Some(Tone::Ok),
+-                "Training complete",
+-                "You were never here.\nUnlocked: Phantom, a palette for ghosts.",
++                "Done",
++                "A dark palette, Phantom, is now\nin Settings > Appearance.",
+                 // Later is the chip on 6; a pill would say it twice.
+-                &[("Enter", "wear it")],
++                &[("Enter", "use it now")],
+             );
+         }
+         let t = *ui.theme();
+         let typed = self.typed.chars().count();
+         match self.n {
+-            0 => typing(ui, "opsec", typed, SWEAR),
+-            1 => typing(ui, "OPSEC", typed, MEAN_IT),
+-            2 => moving(ui, self.dot),
+-            3 => typing(ui, FAKE_EMAIL, typed, EMAIL),
++            0 => typing(ui, "hello", typed, TYPE),
++            1 => typing(ui, "HELLO", typed, CAPS),
++            2 => typing(ui, SYMBOLS, typed, SYM),
++            3 => moving(ui, self.dot),
+             4 => bars(ui),
+-            5 => rows(ui, &self.rows, self.hat, self.paranoia),
++            5 => rows(ui, &self.rows, self.switch, self.size),
+             6 => para(ui, MENU, t.f.body, t.m.lesson.text_h),
+-            _ => para(ui, BOOM_TEXT, t.f.small, t.m.lesson.small_h),
++            _ => para(ui, HOLD, t.f.small, t.m.lesson.small_h),
+         }
+     }
+ }
+ 
+-const SWEAR: &str = "Raise your right hand. Promise you won't hack anything. Type opsec to swear.";
+-const MEAN_IT: &str = "Now say it like you mean it. Press Shift twice for caps lock.";
+-const SOBRIETY: &str = "Field sobriety test. Walk the dot to the ring. Straight line, agent.";
+-/// No domain ending, so it can never be someone's address.
+-const FAKE_EMAIL: &str = "no@pe";
+-const EMAIL: &str =
+-    "Give us your email. Kidding. Type a fake one. Sym, then a key, types its symbol.";
+-const DONT: &str = "A word over a number key says what it does. See 7? It says Don't. So don't.";
+-const HAT: &str = "Put on your tinfoil hat. Turn paranoia up.";
+-const MENU: &str = "Secret menu on 8. Find Next lesson. Tell no one. Fn and H list every key.";
+-const BOOM_TEXT: &str = "Hold 7 to self-destruct. Relax, it's a drill. Anything that erases wants a hold, never Enter. Leaving an app is a hold too: Esc. Fn and Tab switch apps.";
++const TYPE: &str = "Type the word below. A wrong key types nothing.";
++const CAPS: &str = "Press Shift twice for caps lock, then type it in capitals.";
++const SYMBOLS: &str = "me@home";
++const SYM: &str = "Sym, then a key, types the symbol printed on that key.";
++const ARROWS: &str = "When not typing, f, z, x and c are arrows. Go to the ring, then Enter.";
++const NUMBERS: &str = "Each number key does what the word above it says. Press 7 to try.";
++const ROWS_TEXT: &str =
++    "Enter flips a switch. 5 and 7 step a choice. Turn the switch on and set size to large.";
++const MENU: &str = "8 opens the menu. Pick Next lesson there. Fn and H list every key.";
++const HOLD: &str = "Anything that erases asks you to hold a key, never Enter. Hold 7 to try. Nothing here is erased. Esc goes back. Fn and Tab switch apps.";
+ 
+ /// Wrapped text in the soft ink, its lines `h` apart.
+ fn para(ui: &mut Ui, s: &str, f: Font, h: i32) {
+@@ -414,11 +392,11 @@ fn typing(ui: &mut Ui, word: &str, typed: usize, note: &str) {
+     }
+ }
+ 
+-/// The joke, then the board with the dot and the ring, and the keys.
++/// The note, then the board with the dot and the ring, and the keys.
+ fn moving(ui: &mut Ui, dot: (i32, i32)) {
+     let t = *ui.theme();
+     let l = t.m.lesson;
+-    para(ui, SOBRIETY, t.f.small, l.small_h);
++    para(ui, ARROWS, t.f.small, l.small_h);
+     ui.space(l.board_gap);
+     let cell = l.cell;
+     let r = ui.take(cell * BOARD.1);
+@@ -458,7 +436,7 @@ fn moving(ui: &mut Ui, dot: (i32, i32)) {
+     }
+ }
+ 
+-/// Callouts up to the top bar's two ends, then the joke.
++/// Callouts up to the top bar's two ends, then what the number keys do.
+ fn bars(ui: &mut Ui) {
+     let t = *ui.theme();
+     let l = t.m.lesson;
+@@ -477,20 +455,20 @@ fn bars(ui: &mut Ui) {
+     widgets::text_in(c, t.f.small, lr, "where you are", ink);
+     let rr = Rect::new(x + w / 2, y, w - w / 2, l.callout_label_h);
+     widgets::text_right(c, t.f.small, rr.right(), rr, "clock, battery, network", ink);
+-    para(ui, DONT, t.f.body, l.text_h);
++    para(ui, NUMBERS, t.f.body, l.text_h);
+ }
+ 
+ /// Three rows whose right sides differ: a switch, a choice, a page.
+-fn rows(ui: &mut Ui, list: &List, hat: bool, paranoia: usize) {
++fn rows(ui: &mut Ui, list: &List, switch: bool, size: usize) {
+     let t = *ui.theme();
+-    para(ui, HAT, t.f.small, t.m.lesson.small_h);
++    para(ui, ROWS_TEXT, t.f.small, t.m.lesson.small_h);
+     ui.space(t.m.lesson.rows_gap);
+     ui.list(
+         list,
+         &[
+-            Row::toggle("Tinfoil hat", hat).icon("shield"),
+-            Row::choice("Paranoia", PARANOIA[paranoia]).icon("eye"),
+-            Row::link("Secrets").icon("lock"),
++            Row::toggle("Switch", switch).icon("sliders-horizontal"),
++            Row::choice("Size", SIZES[size]).icon("maximize"),
++            Row::link("Details").icon("file"),
+         ],
+     );
+ }
+diff --git a/crates/gh0st-settings/tests/setup_sim.rs b/crates/gh0st-settings/tests/setup_sim.rs
+index 255c3af..b1d31f6 100644
+--- a/crates/gh0st-settings/tests/setup_sim.rs
++++ b/crates/gh0st-settings/tests/setup_sim.rs
+@@ -58,24 +58,24 @@ wait 2500
+ ";
+ 
+ /// The welcome's Enter, then every lesson passed by its keys:
+-/// the oath, the oath in caps, the sobriety walk, Tab past the email, the
+-/// Don't chip, the hat and the paranoia, the menu's Next lesson, the held
+-/// Boom chip, and Enter to wear the reward.
++/// the word, the word in caps, Tab past the symbols, the dot walked to the
++/// ring, the Try chip, the switch and the size, the menu's Next lesson, the
++/// held Erase chip, and Enter to use Phantom.
+ const TOUR: &str = "\
+ wait 300
+ enter
+ wait 300
+-type opsec
++type hello
+ wait 1400
+-type OPSEC
++type HELLO
+ wait 1400
++tab
++wait 300
+ c
+ c
+ x
+ enter
+ wait 1400
+-tab
+-wait 300
+ 7
+ wait 1400
+ 7
+@@ -170,11 +170,11 @@ fn the_tour_passes_each_lesson_by_its_keys() {
+     }
+     let d = scratch("tour");
+     run(&d, TOUR);
+-    // The notice's place, the welcome, eight lessons and the reward: step
+-    // 11 is Country.
++    // The notice's place, the welcome, eight lessons and the done screen:
++    // step 11 is Country.
+     let s = state(&d);
+     assert!(s.contains("step=11\n") && s.contains("tour=1"), "{s}");
+-    // The reward: Phantom earned and worn.
++    // The done screen: Phantom unlocked and in use.
+     let config = d.join("home/.config/cardputerzero/config.json");
+     let config = std::fs::read_to_string(config).unwrap();
+     assert!(config.contains("\"tour_done\": true"), "{config}");
+-- 
+2.56.1
+

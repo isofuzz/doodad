@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:26:29 -0800
+Subject: [PATCH] doodad: the lock and the dark say nothing of notices, no
+ count, no chime
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-shell/src/lock.rs |  2 +-
+ crates/gh0st-shell/src/run.rs  | 32 ++++++++------------------------
+ 2 files changed, 9 insertions(+), 25 deletions(-)
+
+diff --git a/crates/gh0st-shell/src/lock.rs b/crates/gh0st-shell/src/lock.rs
+index bd259be..3f03b07 100644
+--- a/crates/gh0st-shell/src/lock.rs
++++ b/crates/gh0st-shell/src/lock.rs
+@@ -237,7 +237,7 @@ const REST_GAP: i32 = 16;
+ 
+ /// The lock screen, quiet: the time in mono, the date under it, and below
+ /// them a bare password line once Tab then Enter opened it. At rest what
+-/// plays and how many notifications wait take its place. The top bar keeps
++/// plays takes its place; notices never show here. The top bar keeps
+ /// the battery and the network; the caller passes no dock and no clock.
+ pub fn draw(c: &mut Canvas, t: &Theme, s: &Status, l: &widgets::Lock) {
+     c.clear(c.bounds(), t.c.bg);
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index 2fe117f..03b14aa 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -4058,17 +4058,11 @@ impl Shell {
+         self.notices_known = all.iter().map(|n| (n.id(), n.time)).collect();
+         self.notices = all;
+         self.sync_notices();
+-        if let Some(n) = fresh.filter(|_| announce) {
+-            // The dark makes no sound: the chime waits for the wake. The
+-            // lock screen chimes but shows nothing.
+-            if self.screen == Screen::Off {
+-                self.chime_at_wake = true;
+-            } else {
+-                self.sound(Sound::Notice);
+-                if !self.locked() {
+-                    self.announce(&n);
+-                }
+-            }
++        // doodad: the lock and the dark say nothing of notices, not even a
++        // chime. They wait on home and in the list for the unlock.
++        if let Some(n) = fresh.filter(|_| announce && !self.locked()) {
++            self.sound(Sound::Notice);
++            self.announce(&n);
+         }
+     }
+ 
+@@ -4369,29 +4363,19 @@ impl Shell {
+         let wait = self.tries.wait(password::boottime());
+         let pw_on = self.lock_password;
+         let wait_note = format!("Try again in {wait} s");
+-        // Only how many: what they say stays behind the lock.
+-        let waiting = match self.notices.len() {
+-            0 => String::new(),
+-            1 => "1 notification".into(),
+-            n => format!("{n} notifications"),
+-        };
+         let no_password = !self.lock.field_open()
+             && pw_on
+             && !self.probing
+             && self.account.is_some_and(|a| a != Account::Password);
+         // What plays, on the pane at rest, unless the missing password
+-        // needs it. The count of notices then goes at its end.
++        // needs it. No notices here, not even how many (doodad).
+         let playing = self
+             .playing
+             .as_ref()
+             .filter(|_| self.lock_media && !self.lock.field_open() && !no_password)
+             .map(lock::playing_line);
+         let note = if !self.lock.field_open() {
+-            if no_password {
+-                Some((Tone::Info, "No password set"))
+-            } else {
+-                (!waiting.is_empty()).then_some((Tone::Info, waiting.as_str()))
+-            }
++            no_password.then_some((Tone::Info, "No password set"))
+         } else if self.lock.checking {
+             Some((Tone::Info, "Checking\u{2026}"))
+         } else if wait > 0 {
+@@ -4412,7 +4396,7 @@ impl Shell {
+             field: self.lock.field_open().then(|| self.lock.typed()),
+             ready: !self.lock.checking && wait == 0,
+             note,
+-            bell: !self.lock.field_open() && !no_password && !waiting.is_empty(),
++            bell: false,
+             line: playing.as_ref().map(|(icon, text)| (*icon, text.as_str())),
+         };
+         lock::draw(&mut self.canvas, &t, &bar, &l);
+-- 
+2.56.1
+

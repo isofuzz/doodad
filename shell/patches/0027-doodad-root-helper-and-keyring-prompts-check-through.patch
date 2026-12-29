@@ -1,0 +1,272 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:41:56 -0800
+Subject: [PATCH] doodad: root helper and keyring prompts check through
+ doodad-lock; free while unlocked
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/doodad-lock/src/main.rs  |  7 +++++--
+ crates/doodad-lock/src/proto.rs | 19 ++++++++++++++---
+ crates/doodad-lock/src/seal.rs  | 18 +++++++++++++---
+ crates/doodad-lock/src/state.rs | 30 ++++++++++++++++++++------
+ crates/gh0st-shell/src/run.rs   | 12 ++++++-----
+ crates/gh0st/src/auth.rs        | 37 +++++++++++++++++++++++++++++++--
+ 6 files changed, 102 insertions(+), 21 deletions(-)
+
+diff --git a/crates/doodad-lock/src/main.rs b/crates/doodad-lock/src/main.rs
+index 8826a69..15073d6 100644
+--- a/crates/doodad-lock/src/main.rs
++++ b/crates/doodad-lock/src/main.rs
+@@ -9,7 +9,8 @@
+ //!                                  stdout), 2 broken
+ //! doodad-lock lock
+ //! doodad-lock sudo-check           PAM: exit 0 if sudo is free for the caller
+-//! doodad-lock check-secret < s     PAM: exit 0 if the PIN or passphrase is right
++//! doodad-lock check-secret < s     PAM and the root helper: exit 0 if the
++//!                                  PIN or passphrase is right, 7 wrong
+ //! doodad-lock init < passphrase    root, once
+ //! doodad-lock pin < "pass\npin\n"  an empty PIN turns it off
+ //! doodad-lock passphrase < "cur\nnew\n"
+@@ -51,7 +52,9 @@ fn main() {
+             let s = stdin_fields(1);
+             match ask(&[b"verify", &s[0]]).as_deref() {
+                 Some("right" | "pin") => 0,
+-                _ => 1,
++                Some("wrong" | "off") => PAM_AUTH_ERR,
++                Some(w) if w.starts_with("wait ") => PAM_AUTH_ERR,
++                _ => EXIT_BROKEN,
+             }
+         }
+         Some(verb @ ("init" | "pin" | "passphrase")) => {
+diff --git a/crates/doodad-lock/src/proto.rs b/crates/doodad-lock/src/proto.rs
+index 08d625d..477f77b 100644
+--- a/crates/doodad-lock/src/proto.rs
++++ b/crates/doodad-lock/src/proto.rs
+@@ -131,15 +131,28 @@ mod tests {
+         );
+         assert_eq!(handle(&mut l, root, 1000, &mut req(&["sudo"])), "yes");
+         assert_eq!(
+-            handle(&mut l, user, 1000, &mut req(&["pin", "tide lamp orbit", "12"])),
++            handle(
++                &mut l,
++                user,
++                1000,
++                &mut req(&["pin", "tide lamp orbit", "12"])
++            ),
+             "error pin must be 4 to 10 characters"
+         );
+         assert_eq!(
+-            handle(&mut l, user, 1000, &mut req(&["pin", "tide lamp orbit", "1234"])),
++            handle(
++                &mut l,
++                user,
++                1000,
++                &mut req(&["pin", "tide lamp orbit", "1234"])
++            ),
+             "ok"
+         );
+         assert_eq!(handle(&mut l, user, 1000, &mut req(&["lock"])), "ok");
+-        assert_eq!(handle(&mut l, user, 1000, &mut req(&["unlock", "1234"])), "pin");
++        assert_eq!(
++            handle(&mut l, user, 1000, &mut req(&["unlock", "1234"])),
++            "pin"
++        );
+     }
+ 
+     #[test]
+diff --git a/crates/doodad-lock/src/seal.rs b/crates/doodad-lock/src/seal.rs
+index 26bb89a..71b64aa 100644
+--- a/crates/doodad-lock/src/seal.rs
++++ b/crates/doodad-lock/src/seal.rs
+@@ -130,7 +130,13 @@ fn wrap(keys: &[u8], passphrase: &[u8], cost: Cost) -> Result<Vec<u8>, Error> {
+     let ad = header(cost, &salt);
+     let aead = cipher(&*kek);
+     let sealed = aead
+-        .encrypt(&xnonce(&nonce), Payload { msg: keys, aad: &ad })
++        .encrypt(
++            &xnonce(&nonce),
++            Payload {
++                msg: keys,
++                aad: &ad,
++            },
++        )
+         .map_err(|_| Error::Corrupt)?;
+     let mut out = ad;
+     out.extend_from_slice(&nonce);
+@@ -304,7 +310,10 @@ mod tests {
+         let again = open(&file, b"correct horse battery").unwrap();
+         assert_eq!(again.fs.bytes(), keys.fs.bytes());
+         assert_eq!(again.seal.bytes(), keys.seal.bytes());
+-        assert_eq!(open(&file, b"correct horse batterY").err(), Some(Error::Wrong));
++        assert_eq!(
++            open(&file, b"correct horse batterY").err(),
++            Some(Error::Wrong)
++        );
+     }
+ 
+     #[test]
+@@ -347,7 +356,10 @@ mod tests {
+         assert!(back.matches(b"4821", C));
+         assert!(!back.matches(b"4822", C));
+         let (_, other) = create(b"other passphrase", C).unwrap();
+-        assert_eq!(Pin::unseal(&sealed, &other.seal).err(), Some(Error::Corrupt));
++        assert_eq!(
++            Pin::unseal(&sealed, &other.seal).err(),
++            Some(Error::Corrupt)
++        );
+     }
+ 
+     #[test]
+diff --git a/crates/doodad-lock/src/state.rs b/crates/doodad-lock/src/state.rs
+index 3937f9a..fb9a22b 100644
+--- a/crates/doodad-lock/src/state.rs
++++ b/crates/doodad-lock/src/state.rs
+@@ -14,7 +14,7 @@
+ use gh0st_core::password::lock_wait;
+ use zeroize::Zeroizing;
+ 
+-use crate::seal::{self, Cost, Error, Keys, Pin, PIN_MAX};
++use crate::seal::{self, Cost, Error, Keys, PIN_MAX, Pin};
+ 
+ /// Wrong PINs before the PIN is forgotten.
+ pub const PIN_TRIES: u32 = 5;
+@@ -411,7 +411,11 @@ pub mod tests {
+     fn after_a_restart_only_the_passphrase_opens_it() {
+         let mut l = set_up();
+         assert_eq!(l.status().secret(), "passphrase");
+-        assert_eq!(l.unlock(b"4821"), Answer::Wrong, "no PIN before the passphrase");
++        assert_eq!(
++            l.unlock(b"4821"),
++            Answer::Wrong,
++            "no PIN before the passphrase"
++        );
+         assert!(!l.status().unlocked);
+         assert_eq!(l.unlock(PASS), Answer::Right);
+         assert_eq!(l.sys.fs_keys.len(), 1, "the folders open");
+@@ -443,10 +447,18 @@ pub mod tests {
+         assert_eq!(l.unlock(b"0000"), Answer::PinOff);
+         assert_eq!(l.status().secret(), "passphrase");
+         assert!(l.status().pin_off);
+-        assert_eq!(l.unlock(b"4821"), Answer::Wrong, "the right PIN is too late");
++        assert_eq!(
++            l.unlock(b"4821"),
++            Answer::Wrong,
++            "the right PIN is too late"
++        );
+         assert_eq!(l.unlock(PASS), Answer::Right);
+         l.lock();
+-        assert_eq!(l.unlock(b"4821"), Answer::RightPin, "back after the passphrase");
++        assert_eq!(
++            l.unlock(b"4821"),
++            Answer::RightPin,
++            "back after the passphrase"
++        );
+     }
+ 
+     #[test]
+@@ -508,7 +520,10 @@ pub mod tests {
+     fn pin_and_passphrase_changes_need_the_passphrase() {
+         let mut l = set_up();
+         l.unlock(PASS);
+-        assert_eq!(l.set_pin(b"wrong passphrase", b"1111"), Err(Why::WrongPassphrase));
++        assert_eq!(
++            l.set_pin(b"wrong passphrase", b"1111"),
++            Err(Why::WrongPassphrase)
++        );
+         assert_eq!(l.set_pin(PASS, b"12"), Err(Why::BadPin));
+         l.set_pin(PASS, b"777777").unwrap();
+         l.lock();
+@@ -533,6 +548,9 @@ pub mod tests {
+         let mut fresh = Lock::new(Fake::default(), Cost::TEST, Cost::TEST);
+         assert_eq!(fresh.status().secret(), "password");
+         assert_eq!(fresh.init(b"short"), Err(Why::BadPassphrase));
+-        assert!(matches!(fresh.unlock(b"anything at all"), Answer::Broken(_)));
++        assert!(matches!(
++            fresh.unlock(b"anything at all"),
++            Answer::Broken(_)
++        ));
+     }
+ }
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index 4697b2c..c46f552 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -1945,11 +1945,13 @@ impl Shell {
+     fn run_prompt_check(&mut self, mut input: Vec<u8>) {
+         let prog = self.test_prog("GH0ST_CHKPWD", password::CHKPWD);
+         let user = self.user.clone();
+-        if self.start_job_with(
+-            JobKind::PromptCheck,
+-            &[&prog, &user, "nonull"],
+-            Some(&input),
+-        ) {
++        // doodad: the daemon checks the PIN or passphrase; shadow has none.
++        let doodad = self.doodad_prog().filter(|_| self.doodad());
++        let argv: Vec<&str> = match &doodad {
++            Some(d) => vec![d, "check-secret"],
++            None => vec![&prog, &user, "nonull"],
++        };
++        if self.start_job_with(JobKind::PromptCheck, &argv, Some(&input)) {
+             self.prompt_pid = self.jobs.last().map_or(0, |(_, j)| j.pid);
+             if let Some(mut old) = self.prompt_input.replace(input) {
+                 password::wipe(&mut old);
+diff --git a/crates/gh0st/src/auth.rs b/crates/gh0st/src/auth.rs
+index 894d3dd..c7d81dc 100644
+--- a/crates/gh0st/src/auth.rs
++++ b/crates/gh0st/src/auth.rs
+@@ -119,9 +119,36 @@ pub(crate) fn read_line(fd: i32) -> Vec<u8> {
+     out
+ }
+ 
++/// doodad's lock service, when installed: it holds the passphrase and the
++/// PIN, and `/etc/shadow` holds no password at all.
++const DOODAD_LOCK: &str = "/usr/bin/doodad-lock";
++
++fn doodad() -> bool {
++    std::path::Path::new(DOODAD_LOCK).exists()
++}
++
++/// doodad: the device is unlocked (or the caller ran in an app when it
++/// locked), so no password is asked, as for sudo.
++fn doodad_free() -> bool {
++    doodad()
++        && Command::new(DOODAD_LOCK)
++            .arg("sudo-check")
++            .env_clear()
++            .stdin(Stdio::null())
++            .stdout(Stdio::null())
++            .stderr(Stdio::null())
++            .status()
++            .is_ok_and(|s| s.success())
++}
++
+ fn chkpwd(user: &str, password: &[u8]) -> bool {
+-    let child = Command::new(CHKPWD)
+-        .args([user, "nonull"])
++    let (prog, args): (&str, &[&str]) = if doodad() {
++        (DOODAD_LOCK, &["check-secret"])
++    } else {
++        (CHKPWD, &[user, "nonull"])
++    };
++    let child = Command::new(prog)
++        .args(args)
+         .env_clear()
+         .stdin(Stdio::piped())
+         .stdout(Stdio::null())
+@@ -250,6 +277,12 @@ fn check_as(
+         }
+         return Ok(Auth::Ok);
+     }
++    if !fresh && doodad_free() {
++        if let Some(g) = &mut given {
++            wipe(g);
++        }
++        return Ok(Auth::Ok);
++    }
+     let mut password = given.unwrap_or_else(read_password);
+     if password.is_empty() {
+         return Ok(Auth::Required);
+-- 
+2.56.1
+

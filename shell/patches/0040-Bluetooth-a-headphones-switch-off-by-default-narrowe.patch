@@ -1,0 +1,1548 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:09:35 -0800
+Subject: [PATCH] Bluetooth: a headphones switch, off by default; narrower
+ trust and reconnect
+
+Settings > Bluetooth > Headphones (gh0st.bluetooth.headphones, a secure
+key). A flip writes the user's WirePlumber drop-in (monitor.bluez on or
+off), restarts WirePlumber, and trusts and unblocks, or untrusts and
+blocks, every paired audio device (Audio Sink, Handsfree, Headset; never
+a phone). Off, Settings won't pair or connect an audio device, never
+trusts one, and its agent refuses audio services. A Just Works request
+that reaches the agent asks the user instead of accepting.
+
+The session reconnects only with headphones on, and only the audio
+device used last, if bonded, trusted and not blocked; with them off it
+blocks paired audio devices it finds unblocked. A drop pauses the music
+only if it played on Bluetooth (default.configured.audio.sink). A USB
+headset shows its own name in Sound > Output. Bluetooth MIDI's monitor
+is off in gh0st-base. Cx::home() and Driver::config_bool for tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-app/src/page.rs                  |   8 +
+ crates/gh0st-app/src/testing.rs               |   6 +
+ crates/gh0st-core/src/config.rs               |  12 +-
+ crates/gh0st-session/src/bluetooth.rs         | 286 +++++++++++++++--
+ crates/gh0st-session/src/run.rs               |   6 +-
+ crates/gh0st-settings/examples/mockups.rs     |   4 +
+ crates/gh0st-settings/src/app.rs              |  55 ++++
+ crates/gh0st-settings/src/bluez.rs            | 287 +++++++++++++++++-
+ crates/gh0st-settings/src/headphones.rs       |  65 ++++
+ crates/gh0st-settings/src/lib.rs              |   1 +
+ crates/gh0st-settings/src/model/mod.rs        |   2 +
+ crates/gh0st-settings/src/model/output.rs     |  18 +-
+ crates/gh0st-settings/src/model/pages.rs      |  45 ++-
+ crates/gh0st-settings/tests/bt_pair.rs        |  62 +++-
+ .../wireplumber.conf.d/50-gh0st-monitors.conf |   5 +-
+ 15 files changed, 801 insertions(+), 61 deletions(-)
+ create mode 100644 crates/gh0st-settings/src/headphones.rs
+
+diff --git a/crates/gh0st-app/src/page.rs b/crates/gh0st-app/src/page.rs
+index 600873f..be2f5c1 100644
+--- a/crates/gh0st-app/src/page.rs
++++ b/crates/gh0st-app/src/page.rs
+@@ -758,6 +758,14 @@ impl Cx<'_> {
+         Job(id)
+     }
+ 
++    /// The user's home: `$HOME` on the device, a folder of its own in a
++    /// test, so a test never writes the real one.
++    // Gh0st's own apps only, outside SDK v1's promise (docs/sdk.md, Versions).
++    #[doc(hidden)]
++    pub fn home(&self) -> &std::path::Path {
++        &self.s.home
++    }
++
+     /// Where a Network tool runs and writes,
+     /// `~/.local/share/net-tools/<stem>`, named by the app's desktop file
+     /// as the helper names it. The helper makes it on the first run.
+diff --git a/crates/gh0st-app/src/testing.rs b/crates/gh0st-app/src/testing.rs
+index 5c88ca7..91e1e17 100644
+--- a/crates/gh0st-app/src/testing.rs
++++ b/crates/gh0st-app/src/testing.rs
+@@ -434,6 +434,12 @@ impl Driver {
+         &self.rt.open_log
+     }
+ 
++    /// Sets a yes/no key in the test's config, as Settings or the shell would.
++    pub fn config_bool(&mut self, key: &str, on: bool) -> &mut Driver {
++        self.rt.s.settings.set_bool(key, on);
++        self
++    }
++
+     /// Shows the app in another palette, as when `gh0st.palette` changes.
+     pub fn palette(&mut self, name: &str) -> &mut Driver {
+         self.rt
+diff --git a/crates/gh0st-core/src/config.rs b/crates/gh0st-core/src/config.rs
+index 4486180..b59f4e5 100644
+--- a/crates/gh0st-core/src/config.rs
++++ b/crates/gh0st-core/src/config.rs
+@@ -58,7 +58,7 @@ pub const GRANTS: [&str; 6] = ["isolate", "network", "camera", "mic", "input", "
+ 
+ /// A key that changes what runs, what locks, or what an app may reach.
+ pub fn is_secure(k: &str) -> bool {
+-    const KEYS: [&str; 8] = [
++    const KEYS: [&str; 9] = [
+         key::LOCK_PASSWORD,
+         key::LOCK_AFTER,
+         key::LOCK_MEDIA,
+@@ -67,6 +67,7 @@ pub fn is_secure(k: &str) -> bool {
+         key::RECENT_REMEMBER,
+         key::CLIPBOARD_KEEP,
+         key::DRIVE_AUTOMOUNT,
++        key::BT_HEADPHONES,
+     ];
+     KEYS.contains(&k)
+         || k.strip_prefix("gh0st.app.")
+@@ -161,6 +162,10 @@ pub mod key {
+     /// The shell mounts a USB drive when it is plugged in. Off: nothing
+     /// mounts, and every app loses sight of new drives.
+     pub const DRIVE_AUTOMOUNT: &str = "gh0st.drives.automount";
++    /// Bluetooth headphones: PipeWire's audio profiles registered with
++    /// BlueZ, paired audio devices trusted and reconnected. Off (the
++    /// default): no audio profile at all, and bonded audio devices blocked.
++    pub const BT_HEADPHONES: &str = "gh0st.bluetooth.headphones";
+ }
+ 
+ /// The picture home and the lock show when none is set.
+@@ -327,6 +332,11 @@ impl Config {
+         self.get_bool(key::LOCK_PASSWORD).unwrap_or(true)
+     }
+ 
++    /// Bluetooth headphones are allowed. Off unless turned on.
++    pub fn bt_headphones(&self) -> bool {
++        self.get_bool(key::BT_HEADPHONES).unwrap_or(false)
++    }
++
+     pub fn lock_media(&self) -> bool {
+         self.get_bool(key::LOCK_MEDIA).unwrap_or(true)
+     }
+diff --git a/crates/gh0st-session/src/bluetooth.rs b/crates/gh0st-session/src/bluetooth.rs
+index 224c777..48c36ee 100644
+--- a/crates/gh0st-session/src/bluetooth.rs
++++ b/crates/gh0st-session/src/bluetooth.rs
+@@ -1,17 +1,26 @@
+-//! Bluetooth headphones and speakers come back on their own.
++//! Bluetooth headphones and speakers come back on their own, while
++//! Settings > Bluetooth > Headphones is on (`gh0st.bluetooth.headphones`,
++//! off by default).
+ //!
+ //! BlueZ reconnects a classic audio device only after a dropped link, never
+ //! when Bluetooth turns on. So when the adapter powers on, or the session
+-//! starts with it on, this connects every paired, trusted device that
+-//! plays sound, as a phone does. It follows the adapter's Powered on the
+-//! system bus and nothing else: no timer, and devices a scan finds never
+-//! reach it.
++//! starts with it on, this connects the audio device used last, if it is
++//! still paired, bonded and trusted, as a phone does. One device, not every
++//! paired one in turn: each page takes radio time from BLE scanning, and
++//! from a phone that holds the same AirPods. It follows the adapter's
++//! Powered on the system bus and nothing else: no timer, and devices a
++//! scan finds never reach it.
++//!
++//! With headphones off it connects nothing, and it blocks any paired
++//! audio device it finds unblocked (one paired by hand, or before the
++//! switch existed), which takes it off the kernel's accept list.
+ //!
+ //! It also knows whether such a device is connected now ([`Reconnect::headset`]):
+ //! the shell's top bar shows it, and the players pause when the last one
+ //! goes.
+ 
+ use std::collections::BTreeMap;
++use std::path::PathBuf;
+ 
+ use gh0st_dbus::bus::{self, Pending};
+ use gh0st_dbus::{Conn, Kind, Message, Value};
+@@ -40,6 +49,17 @@ struct Dev {
+     connected: bool,
+ }
+ 
++/// Where the path of the audio device used last is kept.
++fn last_file() -> Option<PathBuf> {
++    let home = std::env::var_os("HOME")?;
++    Some(PathBuf::from(home).join(".local/state/gh0st/bt-headset"))
++}
++
++/// The headphones switch, read fresh each time it matters.
++fn headphones_on() -> bool {
++    gh0st_core::config::Config::load(&gh0st_core::config::default_path()).bt_headphones()
++}
++
+ #[derive(Default)]
+ pub struct Reconnect {
+     conn: Option<Conn>,
+@@ -47,17 +67,63 @@ pub struct Reconnect {
+     powered: bool,
+     /// Every device BlueZ has, by object path.
+     devices: BTreeMap<String, Dev>,
++    /// The audio device connected last, by object path.
++    last: Option<String>,
++    /// Kept across sessions here; tests keep it in memory only.
++    last_file: Option<PathBuf>,
++    /// Tests set the switch; else the config says.
++    headphones: Option<bool>,
+ }
+ 
+ impl Reconnect {
+     /// Joins the system bus. Without one, or without BlueZ, nothing runs.
+     pub fn open() -> Reconnect {
+         match Conn::system() {
+-            Ok(c) => Reconnect::new(c),
++            Ok(c) => {
++                let file = last_file();
++                let last = file
++                    .as_ref()
++                    .and_then(|f| std::fs::read_to_string(f).ok())
++                    .map(|s| s.trim().to_string())
++                    .filter(|s| s.starts_with("/org/bluez/"));
++                let mut r = Reconnect::new(c);
++                r.last = last;
++                r.last_file = file;
++                r
++            }
+             Err(_) => Reconnect::default(),
+         }
+     }
+ 
++    fn headphones(&self) -> bool {
++        self.headphones.unwrap_or_else(headphones_on)
++    }
++
++    /// An audio device just connected: it is the one to bring back.
++    fn used(&mut self, path: &str) {
++        if self.last.as_deref() == Some(path) {
++            return;
++        }
++        self.last = Some(path.to_string());
++        if let Some(f) = &self.last_file {
++            if let Some(d) = f.parent() {
++                let _ = std::fs::create_dir_all(d);
++            }
++            let _ = gh0st_core::config::write_atomic(f, path.as_bytes());
++        }
++    }
++
++    /// Notes a device's change; one that plays sound and just connected
++    /// becomes the one used last.
++    fn changed(&mut self, path: &str, d: &Value) {
++        let dev = self.devices.entry(path.to_string()).or_default();
++        let was = dev.audio && dev.connected;
++        update(dev, d);
++        if !was && dev.audio && dev.connected {
++            self.used(path);
++        }
++    }
++
+     /// Over `conn`, which tests connect to a fake BlueZ.
+     pub fn new(conn: Conn) -> Reconnect {
+         let mut r = Reconnect {
+@@ -152,7 +218,7 @@ impl Reconnect {
+                 let Some(changed) = m.body.get(1) else { return };
+                 if iface == DEVICE {
+                     if let Some(path) = m.path.as_deref() {
+-                        update(self.devices.entry(path.to_string()).or_default(), changed);
++                        self.changed(path, changed);
+                     }
+                     return;
+                 }
+@@ -173,7 +239,7 @@ impl Reconnect {
+                 let path = m.body.first().and_then(Value::as_str);
+                 let dev = m.body.get(1).and_then(|i| i.get(DEVICE));
+                 if let (Some(path), Some(d)) = (path, dev) {
+-                    update(self.devices.entry(path.to_string()).or_default(), d);
++                    self.changed(path, d);
+                 }
+             }
+             Kind::Signal if m.is(OBJECT_MANAGER, "InterfacesRemoved") => {
+@@ -200,10 +266,17 @@ impl Reconnect {
+         }
+     }
+ 
+-    /// Connects the audio devices, once the adapter is on.
++    /// Connects the audio device used last, once the adapter is on and
++    /// headphones are allowed. With them off, blocks the paired audio
++    /// devices that aren't.
+     fn objects(&mut self, objects: &Value) {
+         let mut adapter_on = false;
+-        let mut wanted = Vec::new();
++        let mut wanted = None;
++        let mut unblocked = Vec::new();
++        let headphones = self.headphones();
++        // As it was before this answer: a device connected now becomes the
++        // one used last, but that says nothing of what to bring back.
++        let last = self.last.clone();
+         self.devices.clear();
+         for (path, ifaces) in objects.entries() {
+             let Some(path) = path.as_str() else { continue };
+@@ -211,22 +284,77 @@ impl Reconnect {
+                 adapter_on |= flag(a, "Powered");
+             }
+             if let Some(d) = ifaces.get(DEVICE) {
+-                update(self.devices.entry(path.to_string()).or_default(), d);
+-                if comes_back(d) {
+-                    wanted.push(path.to_string());
++                self.changed(path, d);
++                if headphones && last.as_deref() == Some(path) && comes_back(d) {
++                    wanted = Some(path.to_string());
++                }
++                if !headphones && flag(d, "Paired") && plays_sound(d) == Some(true) {
++                    if flag(d, "Trusted") {
++                        unblocked.push((path.to_string(), "Trusted", false));
++                    }
++                    if !flag(d, "Blocked") {
++                        unblocked.push((path.to_string(), "Blocked", true));
++                    }
+                 }
+             }
+         }
++        // Not the adapter's power: BlueZ keeps both while it is off.
++        for (path, prop, on) in unblocked {
++            let m = Message::call(BLUEZ, &path, bus::PROPERTIES, "Set")
++                .arg(Value::str(DEVICE))
++                .arg(Value::str(prop))
++                .arg(Value::variant(Value::Bool(on)));
++            self.call(m, Call::Quiet);
++        }
+         self.powered = adapter_on;
+         if !adapter_on {
+             return;
+         }
+-        for path in wanted {
++        if let Some(path) = wanted {
+             self.call(Message::call(BLUEZ, &path, DEVICE, "Connect"), Call::Quiet);
+         }
+     }
+ }
+ 
++/// The user's chosen output, as PipeWire keeps it (`pw-metadata`'s line
++/// for `default.configured.audio.sink`), was a Bluetooth one, or none was
++/// chosen (then a connected headset outranks the speaker and plays). A
++/// picked speaker or USB headset says the Bluetooth device wasn't playing.
++pub fn output_was_bluetooth(metadata: &str) -> bool {
++    let Some(i) = metadata.find("\"name\":\"") else {
++        return true;
++    };
++    metadata[i + 8..].starts_with("bluez_output.")
++}
++
++/// Asks PipeWire which output the user chose, for `output_was_bluetooth`.
++/// Gives up after 300 ms: a stuck PipeWire must not stop the session.
++pub fn configured_sink() -> String {
++    use std::process::{Command, Stdio};
++    let child = Command::new("pw-metadata")
++        .args(["-n", "default", "0", "default.configured.audio.sink"])
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .spawn();
++    let Ok(mut child) = child else {
++        return String::new();
++    };
++    for _ in 0..30 {
++        if let Ok(Some(_)) = child.try_wait() {
++            let mut out = String::new();
++            if let Some(mut o) = child.stdout.take() {
++                use std::io::Read;
++                let _ = o.read_to_string(&mut out);
++            }
++            return out;
++        }
++        std::thread::sleep(std::time::Duration::from_millis(10));
++    }
++    let _ = child.kill();
++    let _ = child.wait();
++    String::new()
++}
++
+ fn flag(props: &Value, key: &str) -> bool {
+     props
+         .get(key)
+@@ -260,10 +388,21 @@ fn update(dev: &mut Dev, d: &Value) {
+     }
+ }
+ 
+-/// Paired, trusted, not connected, and it plays sound.
++/// Paired with its keys kept, trusted, not blocked, not connected, and it
++/// plays sound. A BlueZ older than `Bonded` counts a pairing as a bond.
+ fn comes_back(d: &Value) -> bool {
+     let audio = plays_sound(d).unwrap_or(false);
+-    flag(d, "Paired") && flag(d, "Trusted") && !flag(d, "Connected") && audio
++    let bonded = d
++        .get("Bonded")
++        .map(Value::inner)
++        .and_then(Value::as_bool)
++        .unwrap_or_else(|| flag(d, "Paired"));
++    flag(d, "Paired")
++        && bonded
++        && flag(d, "Trusted")
++        && !flag(d, "Blocked")
++        && !flag(d, "Connected")
++        && audio
+ }
+ 
+ #[cfg(test)]
+@@ -296,7 +435,9 @@ mod tests {
+                     Value::str(DEVICE),
+                     Value::props([
+                         ("Paired", Value::Bool(paired)),
++                        ("Bonded", Value::Bool(paired)),
+                         ("Trusted", Value::Bool(trusted)),
++                        ("Blocked", Value::Bool(false)),
+                         ("Connected", Value::Bool(connected)),
+                         ("UUIDs", Value::strs([uuid])),
+                     ]),
+@@ -314,6 +455,10 @@ mod tests {
+                     Value::path("/org/bluez/hci0/dev_SPEAKER"),
+                     dev(true, true, false, sink),
+                 ),
++                (
++                    Value::path("/org/bluez/hci0/dev_SPEAKER2"),
++                    dev(true, true, false, sink),
++                ),
+                 (
+                     Value::path("/org/bluez/hci0/dev_UNTRUSTED"),
+                     dev(true, false, false, sink),
+@@ -332,7 +477,17 @@ mod tests {
+ 
+     /// Answers GetManagedObjects with `powered` and returns the Connects.
+     fn round(r: &mut Reconnect, peer: &mut Conn, powered: bool) -> Vec<String> {
++        round_sets(r, peer, powered).0
++    }
++
++    /// The Connects and the property Sets (path, property, value).
++    fn round_sets(
++        r: &mut Reconnect,
++        peer: &mut Conn,
++        powered: bool,
++    ) -> (Vec<String>, Vec<(String, String, bool)>) {
+         let mut connects = Vec::new();
++        let mut sets = Vec::new();
+         for _ in 0..50 {
+             peer.fill().unwrap();
+             while let Some(m) = peer.recv().unwrap() {
+@@ -341,6 +496,13 @@ mod tests {
+                         peer.send(Message::reply(&m).arg(objects(powered))).unwrap();
+                     }
+                     Some("Connect") => connects.push(m.path.clone().unwrap_or_default()),
++                    Some("Set") => {
++                        let prop = m.body.get(1).and_then(Value::as_str).unwrap_or("");
++                        let on = m.body.get(2).map(Value::inner).and_then(Value::as_bool);
++                        let path = m.path.clone().unwrap_or_default();
++                        sets.push((path, prop.to_string(), on.unwrap_or(false)));
++                        peer.send(Message::reply(&m)).unwrap();
++                    }
+                     _ => {
+                         peer.send(Message::reply(&m)).unwrap();
+                     }
+@@ -349,7 +511,7 @@ mod tests {
+             peer.flush().unwrap();
+             r.ready();
+         }
+-        connects
++        (connects, sets)
+     }
+ 
+     fn connected(peer: &mut Conn, dev: &str, on: bool) {
+@@ -365,11 +527,27 @@ mod tests {
+         peer.flush().unwrap();
+     }
+ 
++    /// A Reconnect with the headphones switch at `on`.
++    fn reconnect(conn: Conn, on: bool) -> Reconnect {
++        let mut r = Reconnect::new(conn);
++        r.headphones = Some(on);
++        r
++    }
++
++    fn power_on(peer: &mut Conn) {
++        let on = Message::signal("/org/bluez/hci0", bus::PROPERTIES, "PropertiesChanged")
++            .arg(Value::str(ADAPTER))
++            .arg(Value::props([("Powered", Value::Bool(true))]))
++            .arg(Value::strs::<&str>([]));
++        peer.send(on).unwrap();
++        peer.flush().unwrap();
++    }
++
+     #[test]
+     fn it_knows_while_a_device_that_plays_sound_is_connected() {
+         let (a, b) = gh0st_dbus::conn::pair().unwrap();
+         let mut peer = Conn::raw(b).unwrap();
+-        let mut r = Reconnect::new(Conn::raw(a).unwrap());
++        let mut r = reconnect(Conn::raw(a).unwrap(), true);
+         round(&mut r, &mut peer, true);
+         assert!(r.headset(), "dev_ON plays sound and is connected");
+ 
+@@ -396,21 +574,75 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn audio_devices_come_back_when_the_adapter_powers_on() {
++    fn the_audio_device_used_last_comes_back_when_the_adapter_powers_on() {
+         let (a, b) = gh0st_dbus::conn::pair().unwrap();
+         let mut peer = Conn::raw(b).unwrap();
+-        let mut r = Reconnect::new(Conn::raw(a).unwrap());
++        let mut r = reconnect(Conn::raw(a).unwrap(), true);
+         assert!(round(&mut r, &mut peer, false).is_empty(), "off: nothing");
++        assert_eq!(
++            r.last.as_deref(),
++            Some("/org/bluez/hci0/dev_ON"),
++            "connected now: used last"
++        );
+ 
+-        let on = Message::signal("/org/bluez/hci0", bus::PROPERTIES, "PropertiesChanged")
+-            .arg(Value::str(ADAPTER))
+-            .arg(Value::props([("Powered", Value::Bool(true))]))
+-            .arg(Value::strs::<&str>([]));
+-        peer.send(on).unwrap();
+-        peer.flush().unwrap();
++        r.last = Some("/org/bluez/hci0/dev_SPEAKER2".into());
++        power_on(&mut peer);
+         assert_eq!(
+             round(&mut r, &mut peer, true),
+-            ["/org/bluez/hci0/dev_SPEAKER"]
++            ["/org/bluez/hci0/dev_SPEAKER2"],
++            "that one only, not every paired speaker"
++        );
++
++        r.last = None;
++        power_on(&mut peer);
++        r.powered = false;
++        assert!(round(&mut r, &mut peer, true).is_empty(), "none used yet");
++    }
++
++    #[test]
++    fn a_drop_pauses_only_what_played_on_bluetooth() {
++        let line = |v: &str| {
++            format!(
++                "Found \"default\" metadata 31\nupdate: id:0 key:'default.configured.audio.sink' value:'{v}' type:'Spa:String:JSON'\n"
++            )
++        };
++        assert!(output_was_bluetooth(&line(
++            r#"{"name":"bluez_output.D8_37_3B_35_E0_81.1"}"#
++        )));
++        assert!(!output_was_bluetooth(&line(
++            r#"{"name":"alsa_output.platform-sound.stereo-fallback"}"#
++        )));
++        assert!(!output_was_bluetooth(&line(
++            r#"{"name":"alsa_output.usb-Jabra-00.analog-stereo"}"#
++        )));
++        assert!(
++            output_was_bluetooth("Found \"default\" metadata 31\n"),
++            "none chosen"
++        );
++    }
++
++    #[test]
++    fn with_headphones_off_nothing_comes_back_and_headsets_are_blocked() {
++        let (a, b) = gh0st_dbus::conn::pair().unwrap();
++        let mut peer = Conn::raw(b).unwrap();
++        let mut r = reconnect(Conn::raw(a).unwrap(), false);
++        r.last = Some("/org/bluez/hci0/dev_SPEAKER".into());
++        let (connects, sets) = round_sets(&mut r, &mut peer, true);
++        assert!(connects.is_empty());
++        let mut blocked: Vec<&str> = sets
++            .iter()
++            .filter(|(_, p, on)| p == "Blocked" && *on)
++            .map(|(path, ..)| path.rsplit('/').next().unwrap())
++            .collect();
++        blocked.sort();
++        assert_eq!(
++            blocked,
++            ["dev_ON", "dev_SPEAKER", "dev_SPEAKER2", "dev_UNTRUSTED"],
++            "every paired audio device, not the phone"
++        );
++        assert!(
++            sets.iter()
++                .any(|(path, p, on)| path.ends_with("dev_SPEAKER") && p == "Trusted" && !on)
+         );
+     }
+ }
+diff --git a/crates/gh0st-session/src/run.rs b/crates/gh0st-session/src/run.rs
+index dd52906..8506f54 100644
+--- a/crates/gh0st-session/src/run.rs
++++ b/crates/gh0st-session/src/run.rs
+@@ -571,7 +571,9 @@ impl Session {
+     }
+ 
+     /// Tells the shell when a Bluetooth audio device came or the last one
+-    /// went, and pauses what played on it then.
++    /// went, and pauses what played on it then. Only if it played there:
++    /// with the speaker (or a USB headset) picked as the output, a headset
++    /// that drops, or a bluetoothd that restarts, leaves the music alone.
+     fn sync_headset(&mut self) {
+         let on = self.bluetooth.headset();
+         if on == self.headset {
+@@ -579,7 +581,7 @@ impl Session {
+         }
+         self.headset = on;
+         self.say(&[HEADSET_LINE, if on { "1" } else { "0" }]);
+-        if !on {
++        if !on && crate::bluetooth::output_was_bluetooth(&crate::bluetooth::configured_sink()) {
+             self.player.pause_playing(&mut self.bus);
+         }
+     }
+diff --git a/crates/gh0st-settings/examples/mockups.rs b/crates/gh0st-settings/examples/mockups.rs
+index 5338acf..f5ca0d2 100644
+--- a/crates/gh0st-settings/examples/mockups.rs
++++ b/crates/gh0st-settings/examples/mockups.rs
+@@ -222,6 +222,7 @@ fn sample_state() -> State {
+         },
+         bt_on: true,
+         bt_scanning: false,
++        bt_headphones: true,
+         bt_busy: Some((
+             "/org/bluez/hci0/dev_F4_7B_09_22_10_01".into(),
+             "Connecting\u{2026}",
+@@ -235,6 +236,7 @@ fn sample_state() -> State {
+                 paired: true,
+                 connected: true,
+                 battery: Some(80),
++                blocked: false,
+             },
+             Device {
+                 path: "/org/bluez/hci0/dev_F4_7B_09_22_10_01".into(),
+@@ -244,6 +246,7 @@ fn sample_state() -> State {
+                 paired: true,
+                 connected: false,
+                 battery: None,
++                blocked: false,
+             },
+             Device {
+                 path: "/org/bluez/hci0/dev_5C_EA_1D_8A_3B_70".into(),
+@@ -253,6 +256,7 @@ fn sample_state() -> State {
+                 paired: false,
+                 connected: false,
+                 battery: None,
++                blocked: false,
+             },
+         ],
+         zone: "Europe/London".into(),
+diff --git a/crates/gh0st-settings/src/app.rs b/crates/gh0st-settings/src/app.rs
+index 36ec1d1..adc3901 100644
+--- a/crates/gh0st-settings/src/app.rs
++++ b/crates/gh0st-settings/src/app.rs
+@@ -168,6 +168,8 @@ enum NetJob {
+     GpuMem,
+     /// After the helper unblocks the radio, power it on.
+     BtUnblock,
++    /// WirePlumber restarted to read the headphones drop-in: on or off.
++    Headphones(bool),
+     /// The helper blocks the radio after power off. The image boots every
+     /// radio blocked and systemd-rfkill restores the saved state, so only
+     /// a block keeps Bluetooth off across a reboot.
+@@ -430,6 +432,10 @@ impl Settings {
+         s.lock_media = config.lock_media();
+         s.recent_remember = config.get_bool(key::RECENT_REMEMBER).unwrap_or(true);
+         s.drive_automount = config.drive_automount();
++        s.bt_headphones = config.bt_headphones();
++        if let Some(b) = self.bt.as_mut() {
++            b.set_headphones(s.bt_headphones);
++        }
+         s.recent_count = std::env::var_os("HOME")
+             .map(|h| {
+                 gh0st_core::recent::list(std::path::Path::new(&h), gh0st_core::recent::KEEP).len()
+@@ -987,6 +993,21 @@ impl Settings {
+                     b.power(true);
+                 }
+             }
++            Setting::Headphones => {
++                let on = !self.state.bt_headphones;
++                cx.settings().set_bool(key::BT_HEADPHONES, on);
++                self.state.bt_headphones = on;
++                // Blocked or let back in first, so nothing reconnects in
++                // the second WirePlumber takes.
++                self.bt_open(cx);
++                if let Some(b) = self.bt.as_mut() {
++                    b.apply_headphones(on);
++                }
++                match crate::headphones::write(cx.home(), on) {
++                    Ok(()) => self.run(cx, NetJob::Headphones(on), &crate::headphones::RESTART),
++                    Err(_) => fail(cx, "Couldn't save it"),
++                }
++            }
+             Setting::NetworkTime => {
+                 let arg = if self.state.network_time {
+                     "false"
+@@ -2078,6 +2099,8 @@ impl Settings {
+         if let Some(w) = self.bt_watch.take() {
+             cx.unwatch(w);
+         }
++        let mut b = b;
++        b.set_headphones(self.state.bt_headphones);
+         self.bt_watch = Some(cx.watch(b.fd()));
+         self.bt = Some(b);
+     }
+@@ -2114,6 +2137,7 @@ impl Settings {
+                 paired: d.paired,
+                 connected: d.connected,
+                 battery: d.battery,
++                blocked: d.blocked,
+             })
+             .collect();
+     }
+@@ -2160,6 +2184,18 @@ impl Settings {
+                     },
+                     Ask::BtConfirm,
+                 ),
++                BtEvent::Ask {
++                    name,
++                    ask: BtAsk::Authorize,
++                } => self.ask(
++                    Dialog::Confirm {
++                        title: format!("Pair with {name}?"),
++                        line: "No code to compare. Pair only if it's yours.".into(),
++                        yes: "pair",
++                        no: "cancel",
++                    },
++                    Ask::BtConfirm,
++                ),
+                 BtEvent::Ask {
+                     name,
+                     ask: BtAsk::Enter,
+@@ -2252,6 +2288,12 @@ impl Settings {
+         let Some(b) = self.bt.as_mut() else {
+             return;
+         };
++        // Disconnecting is always fine; pairing or connecting sound waits
++        // for the headphones switch.
++        if !d.connected && b.refused(&path) {
++            cx.toast("Turn headphones on first");
++            return;
++        }
+         let started = if d.connected {
+             b.disconnect(&path)
+         } else if d.paired {
+@@ -2495,6 +2537,19 @@ impl Settings {
+                     fail(cx, &helper::failure(&out));
+                 }
+             }
++            NetJob::Headphones(on) => {
++                if ok {
++                    cx.toast(if *on {
++                        "Headphones on"
++                    } else {
++                        "Headphones off"
++                    });
++                } else {
++                    fail(cx, "Sound didn't restart");
++                }
++                // A headset's sink came or went.
++                self.query_volume(cx);
++            }
+             NetJob::SetOutput => {
+                 if !ok {
+                     fail(cx, "Couldn't play there");
+diff --git a/crates/gh0st-settings/src/bluez.rs b/crates/gh0st-settings/src/bluez.rs
+index 5235d81..bf7a7da 100644
+--- a/crates/gh0st-settings/src/bluez.rs
++++ b/crates/gh0st-settings/src/bluez.rs
+@@ -8,8 +8,17 @@
+ //!   that, BlueZ pairs without bonding: the device works until it
+ //!   disconnects, then is unpaired again.
+ //! - The agent answers BlueZ while Settings pairs a device: a code to
+-//!   compare goes to the user, Just Works and legacy PINs need no one.
+-//!   It refuses pairing that Settings did not start.
++//!   compare goes to the user, and so does a Just Works request that
++//!   reaches it (the device's name, Enter or Esc). Legacy PINs need no
++//!   one. It refuses pairing that Settings did not start. A Pair that
++//!   Settings started and that needs no code never reaches the agent:
++//!   bluetoothd accepts it itself (src/device.c, `device_confirm_passkey`
++//!   with `confirm_hint` while `device->bonding` is set). Picking the row
++//!   by its name on the pair screen is that pairing's confirmation.
++//! - Headphones (`gh0st.bluetooth.headphones`): while off, an audio device
++//!   can't be paired or connected here, is never trusted, its audio
++//!   services are refused, and a bonded one is blocked, which takes it off
++//!   the kernel's accept list so the radio stops page scanning for it.
+ 
+ use std::os::fd::RawFd;
+ 
+@@ -30,6 +39,40 @@ const REJECTED: &str = "org.bluez.Error.Rejected";
+ const AGENT: &str = "/org/gh0st/settings/agent";
+ /// How long the adapter stays pairable at most.
+ const PAIRABLE_SECS: u32 = 180;
++/// The services that carry sound or its remote control, either role:
++/// A2DP, AVRCP, Headset and Handsfree. None is taken while headphones
++/// are off.
++const AUDIO: [&str; 9] = [
++    "0000110a-0000-1000-8000-00805f9b34fb",
++    "0000110b-0000-1000-8000-00805f9b34fb",
++    "0000110c-0000-1000-8000-00805f9b34fb",
++    "0000110d-0000-1000-8000-00805f9b34fb",
++    "0000110e-0000-1000-8000-00805f9b34fb",
++    "00001108-0000-1000-8000-00805f9b34fb",
++    "00001112-0000-1000-8000-00805f9b34fb",
++    "0000111e-0000-1000-8000-00805f9b34fb",
++    "0000111f-0000-1000-8000-00805f9b34fb",
++];
++
++/// What a device that plays to the user offers: Audio Sink, Handsfree,
++/// Headset. A phone offers the other ends (source, gateway) and is no
++/// audio device here, so the phone the Keyboard app types into is never
++/// blocked with the headphones.
++const PLAYS: [&str; 3] = [
++    "0000110b-0000-1000-8000-00805f9b34fb",
++    "0000111e-0000-1000-8000-00805f9b34fb",
++    "00001108-0000-1000-8000-00805f9b34fb",
++];
++
++/// A service UUID that carries sound or its remote control.
++pub fn audio_uuid(uuid: &str) -> bool {
++    AUDIO.contains(&uuid.to_ascii_lowercase().as_str())
++}
++
++/// A device UUID that says it plays sound to the user.
++fn plays_uuid(uuid: &str) -> bool {
++    PLAYS.contains(&uuid.to_ascii_lowercase().as_str())
++}
+ 
+ /// A device BlueZ knows.
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+@@ -58,6 +101,11 @@ pub struct Dev {
+     pub gone: bool,
+     /// Its charge in percent, while BlueZ has one.
+     pub battery: Option<u8>,
++    /// It plays sound or carries a call: an audio UUID, or BlueZ's
++    /// `audio-*` kind before it has UUIDs.
++    pub audio: bool,
++    pub trusted: bool,
++    pub blocked: bool,
+ }
+ 
+ impl Dev {
+@@ -82,6 +130,8 @@ pub enum Op {
+ pub enum Ask {
+     /// Both sides show this code: pair if they match.
+     Confirm(u32),
++    /// Just Works: no code. Pair only if the name is the device in hand.
++    Authorize,
+     /// Type this code on the device.
+     Show(u32),
+     /// The device shows a code: type it here.
+@@ -171,6 +221,8 @@ pub struct Bluez {
+     bonding: Option<(String, String)>,
+     /// The agent call that waits for the user.
+     asking: Option<Message>,
++    /// Headphones allowed: audio devices may pair, connect and be trusted.
++    headphones: bool,
+     dead: bool,
+ }
+ 
+@@ -201,6 +253,7 @@ impl Bluez {
+             busy: None,
+             bonding: None,
+             asking: None,
++            headphones: false,
+             dead: false,
+         };
+         for rule in [
+@@ -443,7 +496,7 @@ impl Bluez {
+                 match via {
+                     Via::Paired => {
+                         self.pairable(false);
+-                        self.trust(&path);
++                        self.trust_if_allowed(&path);
+                     }
+                     Via::Retry(_) => self.agent_default(true),
+                     Via::Asked => {}
+@@ -528,7 +581,7 @@ impl Bluez {
+     fn paired_by_connect(&mut self, path: &str, err: Option<String>, out: &mut Vec<Event>) {
+         self.pairable(false);
+         if self.device(path).is_some_and(Dev::bonded) {
+-            self.trust(path);
++            self.trust_if_allowed(path);
+             self.done(Op::Pair, path, err, out);
+         } else {
+             // It works now, and comes back only through a new pairing.
+@@ -789,17 +842,32 @@ impl Bluez {
+                 Some(Message::reply(&m))
+             }
+             // A service of a paired device, or of the one being paired.
++            // Sound only while headphones are allowed.
+             "AuthorizeService" => {
+                 let known = self.device(&device).is_some_and(|d| d.paired);
+-                Some(if ours || known {
++                let uuid = m.body.get(1).and_then(Value::as_str).unwrap_or("");
++                Some(if audio_uuid(uuid) && !self.headphones {
++                    Message::error(&m, REJECTED, "headphones are off")
++                } else if ours || known {
+                     Message::reply(&m)
+                 } else {
+                     Message::error(&m, REJECTED, "not paired")
+                 })
+             }
+             _ if !ours => Some(Message::error(&m, REJECTED, "Settings is not pairing it")),
+-            // Just Works, started here: nothing to compare.
+-            "RequestAuthorization" => Some(Message::reply(&m)),
++            // Just Works the device started, during a pairing started
++            // here: nothing to compare, so the user says it's theirs.
++            "RequestAuthorization" => {
++                if let Some(old) = self.asking.take() {
++                    self.send_msg(Message::error(&old, REJECTED, "superseded"));
++                }
++                out.push(Event::Ask {
++                    name: self.name_of(&device),
++                    ask: Ask::Authorize,
++                });
++                self.asking = Some(m);
++                None
++            }
+             // An old device's fixed PIN.
+             "RequestPinCode" => Some(Message::reply(&m).arg(Value::str("0000"))),
+             "DisplayPasskey" | "DisplayPinCode" => {
+@@ -889,6 +957,54 @@ impl Bluez {
+         self.set(path, DEVICE, "Trusted", Value::Bool(true), Call::Quiet);
+     }
+ 
++    /// Trusted, unless it is an audio device while headphones are off.
++    fn trust_if_allowed(&mut self, path: &str) {
++        if self.headphones || !self.device(path).is_some_and(|d| d.audio) {
++            self.trust(path);
++        }
++    }
++
++    pub fn headphones(&self) -> bool {
++        self.headphones
++    }
++
++    /// Headphones allowed or not, from the config. Not applied to BlueZ:
++    /// `apply_headphones` does that when the user flips it.
++    pub fn set_headphones(&mut self, on: bool) {
++        self.headphones = on;
++    }
++
++    /// Every paired audio device trusted and unblocked (on), or untrusted
++    /// and blocked (off). Blocking drops its link and takes it off the
++    /// kernel's accept list, so the radio stops page scanning for it.
++    pub fn apply_headphones(&mut self, on: bool) {
++        self.headphones = on;
++        let paths: Vec<String> = self
++            .devices
++            .iter()
++            .filter(|d| d.paired && d.audio)
++            .map(|d| d.path.clone())
++            .collect();
++        for p in paths {
++            // Unblock first: BlueZ refuses nothing on a blocked device,
++            // but its services come back only with the unblock.
++            if on {
++                self.set(&p, DEVICE, "Blocked", Value::Bool(false), Call::Quiet);
++            }
++            self.set(&p, DEVICE, "Trusted", Value::Bool(on), Call::Quiet);
++            if !on {
++                self.set(&p, DEVICE, "Blocked", Value::Bool(true), Call::Quiet);
++            }
++        }
++        self.flush();
++    }
++
++    /// An audio device, while headphones are off: Settings won't pair or
++    /// connect it.
++    pub fn refused(&self, path: &str) -> bool {
++        !self.headphones && self.device(path).is_some_and(|d| d.audio)
++    }
++
+     pub fn power(&mut self, on: bool) {
+         if let Some(a) = self.adapter.clone() {
+             // Off already: BlueZ will not say so again.
+@@ -1074,8 +1190,19 @@ fn update(d: &mut Dev, props: &Value) {
+         d.name = n.trim().to_string();
+     }
+     if let Some(i) = prop_str(props, "Icon") {
++        d.audio |= i.starts_with("audio-");
+         d.icon = i;
+     }
++    if let Some(u) = prop(props, "UUIDs").and_then(Value::as_array) {
++        d.audio =
++            d.icon.starts_with("audio-") || u.iter().any(|u| u.as_str().is_some_and(plays_uuid));
++    }
++    if let Some(t) = flag(props, "Trusted") {
++        d.trusted = t;
++    }
++    if let Some(b) = flag(props, "Blocked") {
++        d.blocked = b;
++    }
+     if let Some(p) = flag(props, "Paired") {
+         d.paired = p;
+     }
+@@ -1169,8 +1296,6 @@ mod tests {
+         assert_eq!(r.error_name.as_deref(), Some(REJECTED), "not pairing");
+ 
+         b.busy = Some((path.into(), Op::Pair, "X".into()));
+-        let r = agent_call(&mut b, &mut peer, "RequestAuthorization", path);
+-        assert_eq!(r.kind, Kind::Return, "Just Works, started here");
+         let r = agent_call(
+             &mut b,
+             &mut peer,
+@@ -1180,6 +1305,150 @@ mod tests {
+         assert_eq!(r.error_name.as_deref(), Some(REJECTED), "another device");
+     }
+ 
++    /// Sends an agent call and returns the events, without waiting for a
++    /// reply: one that waits for the user has none yet.
++    fn agent_ask(b: &mut Bluez, peer: &mut Conn, member: &str, device: &str) -> Vec<Event> {
++        let m = Message::call(":1.1", AGENT, AGENT_IFACE, member)
++            .arg(Value::path(device))
++            .arg(Value::U32(123456));
++        peer.send(m).unwrap();
++        peer.flush().unwrap();
++        let mut out = Vec::new();
++        b.ready(&mut out);
++        out
++    }
++
++    /// The next reply or error `peer` gets.
++    fn reply(peer: &mut Conn) -> Message {
++        loop {
++            peer.fill().unwrap();
++            if let Some(r) = peer.recv().unwrap()
++                && matches!(r.kind, Kind::Return | Kind::Error)
++            {
++                return r;
++            }
++        }
++    }
++
++    #[test]
++    fn just_works_that_reaches_the_agent_asks_the_user() {
++        let (a, p) = gh0st_dbus::conn::pair().unwrap();
++        let mut b = Bluez::new(Conn::raw(a).unwrap());
++        let mut peer = Conn::raw(p).unwrap();
++        let path = "/org/bluez/hci0/dev_X";
++        b.devices.push(dev("X", false, false, true));
++        b.devices[0].path = path.into();
++        b.busy = Some((path.into(), Op::Pair, "X".into()));
++
++        let out = agent_ask(&mut b, &mut peer, "RequestAuthorization", path);
++        assert!(out.contains(&Event::Ask {
++            name: "X".into(),
++            ask: Ask::Authorize
++        }));
++        b.answer(false);
++        assert_eq!(
++            reply(&mut peer).error_name.as_deref(),
++            Some(REJECTED),
++            "Esc"
++        );
++
++        agent_ask(&mut b, &mut peer, "RequestAuthorization", path);
++        b.answer(true);
++        assert_eq!(reply(&mut peer).kind, Kind::Return, "Enter");
++    }
++
++    #[test]
++    fn with_headphones_off_no_audio_service_is_authorized() {
++        let (a, p) = gh0st_dbus::conn::pair().unwrap();
++        let mut b = Bluez::new(Conn::raw(a).unwrap());
++        let mut peer = Conn::raw(p).unwrap();
++        let path = "/org/bluez/hci0/dev_P";
++        b.devices.push(dev("P", true, false, false));
++        b.devices[0].path = path.into();
++        let ask = |b: &mut Bluez, peer: &mut Conn, uuid: &str| {
++            let m = Message::call(":1.1", AGENT, AGENT_IFACE, "AuthorizeService")
++                .arg(Value::path(path))
++                .arg(Value::str(uuid));
++            peer.send(m).unwrap();
++            peer.flush().unwrap();
++            let mut out = Vec::new();
++            b.ready(&mut out);
++            reply(peer)
++        };
++        let hfp = "0000111E-0000-1000-8000-00805F9B34FB";
++        let hid = "00001124-0000-1000-8000-00805f9b34fb";
++        assert_eq!(ask(&mut b, &mut peer, hfp).kind, Kind::Error, "off");
++        assert_eq!(ask(&mut b, &mut peer, hid).kind, Kind::Return, "HID");
++        b.set_headphones(true);
++        assert_eq!(ask(&mut b, &mut peer, hfp).kind, Kind::Return, "on");
++    }
++
++    /// The Set calls `peer` got: (path, property, value).
++    fn sets(peer: &mut Conn) -> Vec<(String, String, bool)> {
++        let mut v = Vec::new();
++        for _ in 0..20 {
++            peer.fill().unwrap();
++            while let Some(m) = peer.recv().unwrap() {
++                if m.member.as_deref() == Some("Set") {
++                    let prop = m.body.get(1).and_then(Value::as_str).unwrap_or("");
++                    let on = m.body.get(2).map(Value::inner).and_then(Value::as_bool);
++                    v.push((m.path.clone().unwrap(), prop.to_string(), on.unwrap()));
++                }
++            }
++        }
++        v
++    }
++
++    #[test]
++    fn headphones_off_blocks_paired_headsets_and_nothing_else() {
++        let (a, p) = gh0st_dbus::conn::pair().unwrap();
++        let mut b = Bluez::new(Conn::raw(a).unwrap());
++        let mut peer = Conn::raw(p).unwrap();
++        let mut buds = dev("Buds", true, true, false);
++        buds.audio = true;
++        let phone = dev("Phone", true, false, false);
++        let mut found = dev("Speaker", false, false, true);
++        found.audio = true;
++        b.devices = vec![buds, phone, found];
++        sets(&mut peer);
++
++        b.apply_headphones(false);
++        assert_eq!(
++            sets(&mut peer),
++            [
++                ("/org/bluez/hci0/dev_Buds".into(), "Trusted".into(), false),
++                ("/org/bluez/hci0/dev_Buds".into(), "Blocked".into(), true),
++            ]
++        );
++        assert!(b.refused("/org/bluez/hci0/dev_Speaker"));
++        assert!(!b.refused("/org/bluez/hci0/dev_Phone"));
++
++        b.apply_headphones(true);
++        assert_eq!(
++            sets(&mut peer),
++            [
++                ("/org/bluez/hci0/dev_Buds".into(), "Blocked".into(), false),
++                ("/org/bluez/hci0/dev_Buds".into(), "Trusted".into(), true),
++            ]
++        );
++        assert!(!b.refused("/org/bluez/hci0/dev_Speaker"));
++    }
++
++    #[test]
++    fn a_device_is_audio_by_what_it_plays_not_what_it_controls() {
++        let mut d = Dev::default();
++        let phone = [
++            "0000110a-0000-1000-8000-00805f9b34fb",
++            "0000110c-0000-1000-8000-00805f9b34fb",
++            "0000111f-0000-1000-8000-00805f9b34fb",
++        ];
++        update(&mut d, &Value::props([("UUIDs", Value::strs(phone))]));
++        assert!(!d.audio, "a phone is a source and a gateway");
++        let buds = ["0000110b-0000-1000-8000-00805f9b34fb"];
++        update(&mut d, &Value::props([("UUIDs", Value::strs(buds))]));
++        assert!(d.audio);
++    }
++
+     /// BlueZ says the adapter went off.
+     fn power_off(b: &mut Bluez, peer: &mut Conn) -> Vec<Event> {
+         adapter_off(b, peer, "Powered")
+diff --git a/crates/gh0st-settings/src/headphones.rs b/crates/gh0st-settings/src/headphones.rs
+new file mode 100644
+index 0000000..330a566
+--- /dev/null
++++ b/crates/gh0st-settings/src/headphones.rs
+@@ -0,0 +1,65 @@
++//! Bluetooth headphones on or off, for WirePlumber: a drop-in in the user's
++//! own config, so no root is needed and it holds across reboots.
++//!
++//! The system drop-in (cardputer repo `system/bluetooth`,
++//! `/etc/wireplumber/wireplumber.conf.d/60-cp0-bluetooth.conf`) disables
++//! WirePlumber's Bluetooth monitor and limits its roles to A2DP source and
++//! the HFP audio gateway. This file comes after it: on, it lets the monitor
++//! load (and register only those two roles with BlueZ); off, it keeps it
++//! disabled, so BlueZ lists no A2DP or HFP service at all. WirePlumber
++//! reads it when it starts, so a flip restarts WirePlumber (a playing
++//! stream skips for about a second).
++
++use std::path::{Path, PathBuf};
++
++/// The drop-in's name: after 60-cp0-bluetooth.conf.
++pub const FILE: &str = "70-headphones.conf";
++
++/// `<home>/.config/wireplumber/wireplumber.conf.d/`, where WirePlumber
++/// looks first (the session sets no `XDG_CONFIG_HOME`; the root half,
++/// `cp0-bt-headphones.path`, watches this path too).
++pub fn dir(home: &Path) -> PathBuf {
++    home.join(".config/wireplumber/wireplumber.conf.d")
++}
++
++/// The drop-in for `on`.
++pub fn text(on: bool) -> String {
++    format!(
++        "# Written by Settings > Bluetooth > Headphones. Off: no Bluetooth audio\n\
++         # profile in BlueZ. On: A2DP source and the HFP gateway only.\n\
++         wireplumber.profiles = {{\n  main = {{\n    monitor.bluez = {}\n  }}\n}}\n",
++        if on { "optional" } else { "disabled" }
++    )
++}
++
++/// Writes the drop-in into `dir`.
++pub fn write_in(dir: &Path, on: bool) -> std::io::Result<()> {
++    std::fs::create_dir_all(dir)?;
++    gh0st_core::config::write_atomic(&dir.join(FILE), text(on).as_bytes())
++}
++
++/// Writes the user's drop-in under `home`.
++pub fn write(home: &Path, on: bool) -> std::io::Result<()> {
++    write_in(&dir(home), on)
++}
++
++/// What restarts WirePlumber, so it reads the drop-in.
++pub const RESTART: [&str; 4] = ["systemctl", "--user", "restart", "wireplumber.service"];
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn on_lets_the_monitor_load_and_off_keeps_it_out() {
++        let dir = std::env::temp_dir().join(format!("hp-{}", std::process::id()));
++        write_in(&dir, false).unwrap();
++        let off = std::fs::read_to_string(dir.join(FILE)).unwrap();
++        assert!(off.contains("monitor.bluez = disabled"));
++        write_in(&dir, true).unwrap();
++        let on = std::fs::read_to_string(dir.join(FILE)).unwrap();
++        assert!(on.contains("monitor.bluez = optional"));
++        assert!(!on.contains("roles"), "the roles are the system file's");
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++}
+diff --git a/crates/gh0st-settings/src/lib.rs b/crates/gh0st-settings/src/lib.rs
+index a4277f8..4c39b93 100644
+--- a/crates/gh0st-settings/src/lib.rs
++++ b/crates/gh0st-settings/src/lib.rs
+@@ -5,6 +5,7 @@
+ 
+ pub mod app;
+ pub mod bluez;
++pub mod headphones;
+ pub mod model;
+ pub mod setup;
+ pub mod wallpaper;
+diff --git a/crates/gh0st-settings/src/model/mod.rs b/crates/gh0st-settings/src/model/mod.rs
+index 725d6b8..4bbf949 100644
+--- a/crates/gh0st-settings/src/model/mod.rs
++++ b/crates/gh0st-settings/src/model/mod.rs
+@@ -102,6 +102,8 @@ pub enum Setting {
+     AppNetTools(String),
+     WifiRadio,
+     Bluetooth,
++    /// Bluetooth headphones allowed: audio profiles, trust, reconnect.
++    Headphones,
+     NetworkTime,
+     ConnAuto,
+     ConnMethod,
+diff --git a/crates/gh0st-settings/src/model/output.rs b/crates/gh0st-settings/src/model/output.rs
+index b5a59ab..660f5b8 100644
+--- a/crates/gh0st-settings/src/model/output.rs
++++ b/crates/gh0st-settings/src/model/output.rs
+@@ -1,4 +1,5 @@
+-//! Where sound plays: the built-in speaker or a Bluetooth device. pactl's
++//! Where sound plays: the built-in speaker, a USB headset or a Bluetooth
++//! device. pactl's
+ //! output read into Settings state; the jobs run it.
+ 
+ /// The default sink, then every sink, between markers.
+@@ -26,7 +27,11 @@ pub fn parse(out: &str) -> (Vec<Output>, String) {
+             let Some(n) = name.take() else {
+                 continue;
+             };
+-            let label = if n.starts_with("alsa_output.") {
++            // A USB headset or sound card by its own name; the built-in
++            // codec (speaker, and the jack's port on it) is the Speaker.
++            let label = if n.starts_with("alsa_output.usb-") {
++                d.to_string()
++            } else if n.starts_with("alsa_output.") {
+                 "Speaker".to_string()
+             } else if n.starts_with("bluez_output.") {
+                 d.to_string()
+@@ -47,13 +52,18 @@ mod tests {
+ Sink #41\n\tState: IDLE\n\tName: alsa_output.platform-sound.stereo-fallback\n\
+ \tDescription: Built-in Audio Stereo\n\
+ Sink #77\n\tName: gh0st-park-812\n\tDescription: Null Output\n\
+-Sink #90\n\tName: bluez_output.D8_37_3B_35_E0_81.1\n\tDescription: JBL Xtreme 3\n";
++Sink #90\n\tName: bluez_output.D8_37_3B_35_E0_81.1\n\tDescription: JBL Xtreme 3\n\
++Sink #95\n\tName: alsa_output.usb-GN_Netcom_Jabra_EVOLVE_20-00.analog-stereo\n\
++\tDescription: Jabra EVOLVE 20 Analog Stereo\n";
+ 
+     #[test]
+     fn the_speaker_and_bluetooth_but_no_parked_app() {
+         let (v, default) = parse(OUT);
+         let labels: Vec<&str> = v.iter().map(|o| o.label.as_str()).collect();
+-        assert_eq!(labels, ["Speaker", "JBL Xtreme 3"]);
++        assert_eq!(
++            labels,
++            ["Speaker", "JBL Xtreme 3", "Jabra EVOLVE 20 Analog Stereo"]
++        );
+         assert_eq!(default, "bluez_output.D8_37_3B_35_E0_81.1");
+     }
+ }
+diff --git a/crates/gh0st-settings/src/model/pages.rs b/crates/gh0st-settings/src/model/pages.rs
+index 1ad2026..bb9e142 100644
+--- a/crates/gh0st-settings/src/model/pages.rs
++++ b/crates/gh0st-settings/src/model/pages.rs
+@@ -115,6 +115,8 @@ pub struct Device {
+     pub connected: bool,
+     /// Its charge in percent, where it tells one (AirPods do).
+     pub battery: Option<u8>,
++    /// Blocked in BlueZ: an audio device while headphones are off.
++    pub blocked: bool,
+ }
+ 
+ impl Device {
+@@ -371,6 +373,8 @@ pub struct State {
+     pub hotspot: Hotspot,
+     pub bt_on: bool,
+     pub bt_scanning: bool,
++    /// Bluetooth headphones allowed (`gh0st.bluetooth.headphones`).
++    pub bt_headphones: bool,
+     /// The device a pair, connect or disconnect is working on, and the word
+     /// its row shows meanwhile.
+     pub bt_busy: Option<(String, &'static str)>,
+@@ -1348,12 +1352,22 @@ fn conn(s: &State, name: &str) -> Vec<Item> {
+ }
+ 
+ fn bluetooth(s: &State) -> Vec<Item> {
+-    let mut out = vec![Item::new(
+-        "bluetooth",
+-        "Bluetooth",
+-        Value::Toggle(s.bt_on),
+-        Act::Set(Setting::Bluetooth),
+-    )];
++    let mut out = vec![
++        Item::new(
++            "bluetooth",
++            "Bluetooth",
++            Value::Toggle(s.bt_on),
++            Act::Set(Setting::Bluetooth),
++        ),
++        // Off: no audio profile in BlueZ at all, and paired headphones
++        // blocked. Set with the radio off too: it is a rule, not a link.
++        Item::new(
++            "headphones",
++            "Headphones",
++            Value::Toggle(s.bt_headphones),
++            Act::Set(Setting::Headphones),
++        ),
++    ];
+     if !s.bt_on {
+         return out;
+     }
+@@ -1370,6 +1384,8 @@ fn bluetooth(s: &State) -> Vec<Item> {
+                 Some(p) => format!("{p}%"),
+                 None => "Connected".into(),
+             }
++        } else if d.blocked {
++            "Blocked".into()
+         } else if d.paired {
+             "Paired".into()
+         } else {
+@@ -2869,6 +2885,21 @@ mod tests {
+         assert_eq!(p.item(1).unwrap().act, Act::Open(PageId::TimeZone(None)));
+     }
+ 
++    #[test]
++    fn headphones_sit_under_the_switch_off_and_on() {
++        for bt_on in [false, true] {
++            let s = State {
++                bt_on,
++                ..State::default()
++            };
++            let p = build(&PageId::Bluetooth, &s);
++            let row = p.item(1).unwrap();
++            assert_eq!(row.label, "Headphones");
++            assert_eq!(row.value, Value::Toggle(false), "off unless turned on");
++            assert_eq!(row.act, Act::Set(Setting::Headphones));
++        }
++    }
++
+     #[test]
+     fn a_connected_headset_shows_its_charge() {
+         let dev = |name: &str, connected, battery| Device {
+@@ -2890,7 +2921,7 @@ mod tests {
+             ..State::default()
+         };
+         let p = build(&PageId::Bluetooth, &s);
+-        let values: Vec<Value> = (1..4).map(|i| p.item(i).unwrap().value.clone()).collect();
++        let values: Vec<Value> = (2..5).map(|i| p.item(i).unwrap().value.clone()).collect();
+         assert_eq!(
+             values,
+             [
+diff --git a/crates/gh0st-settings/tests/bt_pair.rs b/crates/gh0st-settings/tests/bt_pair.rs
+index 2ff3911..9271ccf 100644
+--- a/crates/gh0st-settings/tests/bt_pair.rs
++++ b/crates/gh0st-settings/tests/bt_pair.rs
+@@ -7,6 +7,7 @@ use gh0st_settings::app::Settings;
+ 
+ mod common;
+ use common::fakebluez::{self, ADAPTER, Dev};
++use gh0st_core::config::key::BT_HEADPHONES as HEADPHONES;
+ 
+ #[test]
+ fn scan_pair_and_forget() {
+@@ -19,6 +20,7 @@ fn scan_pair_and_forget() {
+     let (conn, bluez) = fakebluez::start(true, vec![buds, jbl]);
+ 
+     let mut d = Driver::new(Settings::new().with_bluez(conn));
++    d.config_bool(HEADPHONES, true);
+     d.jobs(2000).pump(200);
+     d.keys("x\nx\nx\nenter").pump(200);
+     assert_eq!(d.title(), "Bluetooth");
+@@ -29,8 +31,8 @@ fn scan_pair_and_forget() {
+     d.wait(20_100).pump(200);
+     assert!(bluez.called(&format!("StopDiscovery {ADAPTER}")));
+ 
+-    // The switch, Buds (paired), then JBL (found).
+-    d.keys("x\nx\nenter").pump(300);
++    // The switch, Headphones, Buds (paired), then JBL (found).
++    d.keys("x\nx\nx\nenter").pump(300);
+     let calls = bluez.calls();
+     let order = [
+         format!("Set {ADAPTER} PairableTimeout=180"),
+@@ -48,7 +50,7 @@ fn scan_pair_and_forget() {
+     assert_eq!(d.toast(), Some("Paired with JBL Xtreme 3"));
+     assert!(!bluez.called("RequestDefaultAgent /org/bluez"));
+ 
+-    // JBL, connected, is first now: the third row is Buds. A tap asks for
++    // JBL, connected, is first now: the fourth row is Buds. A tap asks for
+     // a hold; the hold forgets.
+     d.keys("backspace").pump(200);
+     assert_eq!(d.toast(), Some("Hold to forget"));
+@@ -69,11 +71,12 @@ fn a_refusal_says_so() {
+     jbl.refuse = Some("org.bluez.Error.AuthenticationRejected");
+     let (conn, bluez) = fakebluez::start(true, vec![jbl]);
+     let mut d = Driver::new(Settings::new().with_bluez(conn));
++    d.config_bool(HEADPHONES, true);
+     d.jobs(2000).pump(200);
+     d.keys("x\nx\nx\nenter").pump(200);
+     d.keys("u").pump(200);
+     d.wait(20_100).pump(200);
+-    d.keys("x\nenter").pump(300);
++    d.keys("x\nx\nenter").pump(300);
+     assert_eq!(d.toast(), Some("JBL Xtreme 3 refused to pair"));
+     assert!(bluez.called(&format!("Set {ADAPTER} Pairable=false")));
+ }
+@@ -87,10 +90,11 @@ fn a_paired_speaker_that_does_not_connect_stays_trusted() {
+     let path = jbl.path.clone();
+     let (conn, bluez) = fakebluez::start(true, vec![jbl]);
+     let mut d = Driver::new(Settings::new().with_bluez(conn));
++    d.config_bool(HEADPHONES, true);
+     d.jobs(2000).pump(200);
+     d.keys("x\nx\nx\nenter").pump(200);
+     d.keys("u").pump(200).wait(20_100).pump(200);
+-    d.keys("x\nenter").pump(300);
++    d.keys("x\nx\nenter").pump(300);
+     // It is bonded: the session brings back only what is trusted.
+     assert!(bluez.called(&format!("Set {path} Trusted=true")));
+     assert_eq!(d.toast(), Some("Couldn't reach JBL Xtreme 3"));
+@@ -104,11 +108,12 @@ fn pair_pad(mut pad: Dev) -> (Driver, fakebluez::Fake) {
+     pad.hidden = true;
+     let (conn, bluez) = fakebluez::start(true, vec![pad]);
+     let mut d = Driver::new(Settings::new().with_bluez(conn));
++    d.config_bool(HEADPHONES, true);
+     d.jobs(2000).pump(200);
+     d.keys("x\nx\nx\nenter").pump(200);
+     d.keys("u").pump(200).wait(20_100).pump(200);
+-    // Row 1 is the pad: the list keeps it though its name is empty.
+-    d.keys("x\nenter").pump(400);
++    // Row 2 is the pad: the list keeps it though its name is empty.
++    d.keys("x\nx\nenter").pump(400);
+     (d, bluez)
+ }
+ 
+@@ -249,6 +254,7 @@ fn a_refused_scan_ends_the_pairing_that_waited() {
+     pad.hidden = true;
+     let (conn, bluez) = fakebluez::start(true, vec![pad]);
+     let mut d = Driver::new(Settings::new().with_bluez(conn));
++    d.config_bool(HEADPHONES, true);
+     d.jobs(2000).pump(200);
+     d.keys("x\nx\nx\nenter").pump(200);
+     // A scan finds the pad; stopping it drops it, as BlueZ does with what
+@@ -257,7 +263,7 @@ fn a_refused_scan_ends_the_pairing_that_waited() {
+     // Pairing looks for it again, and a discovery the kernel still thinks
+     // runs says Busy.
+     bluez.refuse_scan(Some("org.bluez.Error.InProgress"));
+-    d.keys("x\nenter").pump(400);
++    d.keys("x\nx\nenter").pump(400);
+     assert_eq!(d.toast(), Some("Bluetooth is busy. Turn it off and on"));
+     // The pairing ended with the scan. Enter on the pad, which kept its
+     // row, starts a new one, instead of "One moment" for good.
+@@ -277,13 +283,14 @@ fn a_second_scan_still_lists_what_bluez_saw_lately() {
+     let jbl_path = jbl.path.clone();
+     let (conn, bluez) = fakebluez::start(true, vec![jbl]);
+     let mut d = Driver::new(Settings::new().with_bluez(conn));
++    d.config_bool(HEADPHONES, true);
+     d.jobs(2000).pump(200);
+     d.keys("x\nx\nx\nenter").pump(200);
+     // The first scan finds it; the second hears nothing new of it.
+     d.keys("u").pump(200).wait(20_100).pump(200);
+     d.keys("u").pump(200).wait(20_100).pump(200);
+     assert_ne!(d.toast(), Some("Nothing found. Is it in pairing mode?"));
+-    d.keys("x\nenter").pump(300);
++    d.keys("x\nx\nenter").pump(300);
+     assert!(bluez.called(&format!("Pair {jbl_path}")));
+ }
+ 
+@@ -294,15 +301,50 @@ fn a_pairing_that_found_its_device_leaves_no_scan_timer_behind() {
+     jbl.hidden = true;
+     let (conn, bluez) = fakebluez::start(true, vec![jbl]);
+     let mut d = Driver::new(Settings::new().with_bluez(conn));
++    d.config_bool(HEADPHONES, true);
+     d.jobs(2000).pump(200);
+     d.keys("x\nx\nx\nenter").pump(200);
+     // Found, then dropped when the scan stops: pairing looks for it again,
+     // finds it at once and stops that scan.
+     d.keys("u").pump(200).wait(20_100).pump(200);
+-    d.keys("x\nenter").pump(400);
++    d.keys("x\nx\nenter").pump(400);
+     assert!(bluez.called("Pair /org/bluez/hci0/dev_D8_37_3B_35_E0_81"));
+     assert_eq!(d.toast(), Some("Paired with JBL Xtreme 3"));
+     // The stopped scan's timer would say "Nothing found" now.
+     d.wait(20_100).pump(200);
+     assert_ne!(d.toast(), Some("Nothing found. Is it in pairing mode?"));
+ }
++
++#[test]
++fn with_headphones_off_a_speaker_is_not_paired_and_the_switch_lets_it() {
++    common::stub_tools();
++    let mut jbl = Dev::new("D8:37:3B:35:E0:81", "JBL Xtreme 3");
++    jbl.hidden = true;
++    let path = jbl.path.clone();
++    let (conn, bluez) = fakebluez::start(true, vec![jbl]);
++    let mut d = Driver::new(Settings::new().with_bluez(conn));
++    d.jobs(2000).pump(200);
++    d.keys("x\nx\nx\nenter").pump(200);
++    d.keys("u").pump(200).wait(20_100).pump(200);
++    d.keys("x\nx\nenter").pump(300);
++    assert_eq!(d.toast(), Some("Turn headphones on first"));
++    assert!(!bluez.called(&format!("Pair {path}")));
++    assert!(!bluez.called(&format!("Set {ADAPTER} Pairable=true")));
++
++    // Row 1 is the switch: on, WirePlumber restarts, and the speaker pairs.
++    // (A key while a toast shows only closes it: wait it out.)
++    d.wait(5000)
++        .keys("up")
++        .pump(200)
++        .keys("enter")
++        .pump(200)
++        .jobs(3000);
++    assert_eq!(d.toast(), Some("Headphones on"));
++    let dropin = d
++        .home()
++        .join(".config/wireplumber/wireplumber.conf.d/70-headphones.conf");
++    let text = std::fs::read_to_string(dropin).unwrap();
++    assert!(text.contains("monitor.bluez = optional"), "{text}");
++    d.wait(5000).keys("down").pump(200).keys("enter").pump(400);
++    assert!(bluez.called(&format!("Pair {path}")));
++}
+diff --git a/os/packages/gh0st-base/root/usr/share/wireplumber/wireplumber.conf.d/50-gh0st-monitors.conf b/os/packages/gh0st-base/root/usr/share/wireplumber/wireplumber.conf.d/50-gh0st-monitors.conf
+index 64b2ed6..9c4220c 100644
+--- a/os/packages/gh0st-base/root/usr/share/wireplumber/wireplumber.conf.d/50-gh0st-monitors.conf
++++ b/os/packages/gh0st-base/root/usr/share/wireplumber/wireplumber.conf.d/50-gh0st-monitors.conf
+@@ -1,10 +1,13 @@
+ # Camera apps use libcamera directly, and nothing plays MIDI. Without
+ # these monitors PipeWire keeps no node for each of the camera stack's
+-# video devices: 1.7 MB less, measured on the device.
++# video devices: 1.7 MB less, measured on the device. Bluetooth MIDI is
++# off too: its monitor publishes a BLE MIDI GATT service (03b80e5a-...)
++# to anything in range, and no app uses it.
+ wireplumber.profiles = {
+   main = {
+     monitor.v4l2 = disabled
+     monitor.libcamera = disabled
+     monitor.alsa-midi = disabled
++    monitor.bluez-midi = disabled
+   }
+ }
+-- 
+2.56.1
+

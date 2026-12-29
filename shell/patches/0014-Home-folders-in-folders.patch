@@ -1,0 +1,579 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: doodad contributors <doodad@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 18:51:20 -0800
+Subject: [PATCH] Home: folders in folders
+
+A folder may be a path: gh0st.app.<id>.folder = "radio/wifi" shows a radio
+tile on home, a wifi tile inside radio, and the app inside wifi. Back goes up
+one level. Pins, sort, move, digits and badges work per level; search in a
+folder covers its subfolders; renaming a folder renames its subfolders too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/gh0st-core/src/apps.rs          |  32 +++-
+ crates/gh0st-shell/examples/mockups.rs |  51 ++++++
+ crates/gh0st-shell/src/folder_card.rs  |   6 +-
+ crates/gh0st-shell/src/home.rs         | 227 ++++++++++++++++++++-----
+ crates/gh0st-shell/src/run.rs          |  45 +++--
+ 5 files changed, 301 insertions(+), 60 deletions(-)
+
+diff --git a/crates/gh0st-core/src/apps.rs b/crates/gh0st-core/src/apps.rs
+index af78ab0..fc3619a 100644
+--- a/crates/gh0st-core/src/apps.rs
++++ b/crates/gh0st-core/src/apps.rs
+@@ -288,14 +288,26 @@ pub fn move_in_level(
+     Some(out)
+ }
+ 
+-/// The pins with folder `old` renamed `new`. Into a pinned folder: one pin.
++/// The pins with folder `old` renamed `new`, its subfolders' too
++/// (`folder:old/x` becomes `folder:new/x`). Into a pinned folder: one pin.
+ pub fn rename_folder_pin(pins: &[String], old: &str, new: &str) -> Vec<String> {
+-    let (old, new) = (format!("folder:{old}"), format!("folder:{new}"));
+-    let merge = pins.contains(&new);
+-    pins.iter()
+-        .filter(|p| !(merge && **p == old))
+-        .map(|p| if *p == old { new.clone() } else { p.clone() })
+-        .collect()
++    let moved = |p: &str| -> Option<String> {
++        let rest = p.strip_prefix("folder:")?;
++        if rest == old {
++            return Some(format!("folder:{new}"));
++        }
++        rest.strip_prefix(old)
++            .filter(|r| r.starts_with('/'))
++            .map(|r| format!("folder:{new}{r}"))
++    };
++    let mut out: Vec<String> = Vec::with_capacity(pins.len());
++    for p in pins {
++        let q = moved(p).unwrap_or_else(|| p.clone());
++        if !out.contains(&q) {
++            out.push(q);
++        }
++    }
++    out
+ }
+ 
+ /// An app's own name on home, set from home's menu: `gh0st.app.<file>.name`.
+@@ -901,6 +913,12 @@ mod tests {
+             "merged"
+         );
+         assert_eq!(rename_folder_pin(&pins, "q", "r"), pins, "not pinned");
++        let pins = v("folder:radio folder:radio/wifi folder:radiohead x");
++        assert_eq!(
++            rename_folder_pin(&pins, "radio", "rf"),
++            v("folder:rf folder:rf/wifi folder:radiohead x"),
++            "subfolders follow, a name that only starts the same stays"
++        );
+     }
+ 
+     #[test]
+diff --git a/crates/gh0st-shell/examples/mockups.rs b/crates/gh0st-shell/examples/mockups.rs
+index 76fcbd1..a97290f 100644
+--- a/crates/gh0st-shell/examples/mockups.rs
++++ b/crates/gh0st-shell/examples/mockups.rs
+@@ -224,6 +224,54 @@ fn folders(t: &Theme, stock: Option<&Path>, layout: Layout, open: bool) -> Canva
+     c
+ }
+ 
++/// The text home with folders in folders: home, `radio`, `radio/wifi`.
++fn nested(t: &Theme, open: &[&str]) -> Canvas {
++    let apps: [(&str, &str); 17] = [
++        ("notes", "homelab"),
++        ("pi", "homelab"),
++        ("tigard", "hardware"),
++        ("scan", "net"),
++        ("btradar", "radio/bluetooth"),
++        ("meshtastic", "radio/lora"),
++        ("nfc", "radio/nfc\u{b7}ir"),
++        ("jacker", "radio/nrf"),
++        ("sdr", "radio/sdr"),
++        ("subghz", "radio/sub-ghz"),
++        ("wardrive", "radio/wifi"),
++        ("recon", "radio/wifi"),
++        ("findcam", "radio/wifi"),
++        ("sensors", "sensors"),
++        ("piano", "sounds"),
++        ("settings", "system"),
++        ("calc", "tools"),
++    ];
++    let all = apps
++        .iter()
++        .map(|(n, f)| Entry {
++            id: n.to_string(),
++            name: n.to_string(),
++            note: String::new(),
++            icon: Icon::Letter { tint: 0 },
++            count: 0,
++            folder: f.to_string(),
++            is_folder: false,
++            seen: 0,
++        })
++        .collect();
++    let pins = vec!["folder:homelab".to_string(), "notes".to_string()];
++    let mut h = Home::new(all, &pins, Layout::Text, t);
++    h.set_sort(home::Sort::Name);
++    for name in open {
++        let pos = h.level_keys().iter().position(|k| k.ends_with(name)).unwrap();
++        h.select(pos);
++        h.enter_folder(0);
++        h.settle(1000);
++    }
++    let mut c = new_canvas(t);
++    h.draw(&mut c, t, &status(&[], Some(0), ""), 0);
++    c
++}
++
+ fn charging(t: &Theme, stock: Option<&Path>, percent: u8) -> Canvas {
+     let mut h = Home::new(entries(t, stock), &pins(), Layout::Grid, t);
+     h.select(1);
+@@ -608,6 +656,9 @@ fn scenes(palette: theme::Palette, stock: Option<&Path>, all: bool) -> Vec<(&'st
+             ("home-grid", home(&t, stock, Layout::Grid, None)),
+             ("home-text", home(&t, stock, Layout::Text, None)),
+             ("home-text-bottom", home_text_bottom(&t, stock)),
++            ("home-nested", nested(&t, &[])),
++            ("home-nested-radio", nested(&t, &["radio"])),
++            ("home-nested-wifi", nested(&t, &["radio", "radio/wifi"])),
+             ("home-list", home(&t, stock, Layout::List, None)),
+             ("home-row", home(&t, stock, Layout::Row, None)),
+             ("home-folders", folders(&t, stock, Layout::Grid, false)),
+diff --git a/crates/gh0st-shell/src/folder_card.rs b/crates/gh0st-shell/src/folder_card.rs
+index ec2924b..54fe6c4 100644
+--- a/crates/gh0st-shell/src/folder_card.rs
++++ b/crates/gh0st-shell/src/folder_card.rs
+@@ -78,10 +78,12 @@ impl FolderCard {
+         }
+     }
+ 
+-    pub fn rename_folder(name: &str) -> FolderCard {
++    /// Renames the folder at `path` (`radio/wifi`); the card shows and
++    /// edits its `name` (`wifi`).
++    pub fn rename_folder(path: &str, name: &str) -> FolderCard {
+         FolderCard {
+             kind: Kind::RenameFolder,
+-            ..FolderCard::new(name, name, name)
++            ..FolderCard::new(path, name, name)
+         }
+     }
+ 
+diff --git a/crates/gh0st-shell/src/home.rs b/crates/gh0st-shell/src/home.rs
+index 8404829..b2df805 100644
+--- a/crates/gh0st-shell/src/home.rs
++++ b/crates/gh0st-shell/src/home.rs
+@@ -7,8 +7,10 @@
+ //!
+ //! Folders are home's alone: an app's folder (Settings > Apps, or home's
+ //! menu) groups it under one tile, which opens to its apps. An app opens
+-//! the same from a folder as from home. Search on home finds every app wherever it sits;
+-//! in a folder, only its apps.
++//! the same from a folder as from home. A folder may hold folders: its path
++//! (`radio/wifi`) puts a `wifi` tile in `radio`, and back goes up one level.
++//! Search on home finds every app wherever it sits; in a folder, only the
++//! apps in it and its subfolders.
+ //!
+ //! Motion is short (`gh0st.animations` turns it off): the selection frame
+ //! glides to the new item, a page change slides the grid or scrolls the
+@@ -309,10 +311,11 @@ pub struct Entry {
+     pub icon: Icon,
+     /// The number from the app's notice, on its badge. 0: none.
+     pub count: u32,
+-    /// The folder it sits in on home. Empty: on home itself.
++    /// The folder it sits in on home, as a path: `radio/wifi` is `wifi` in
++    /// `radio`. Empty: on home itself.
+     pub folder: String,
+-    /// A folder's tile, made by home from its apps. Its `id` and `name` are
+-    /// the folder's name.
++    /// A folder's tile, made by home from its apps. Its `id` is the folder's
++    /// path, its `name` the path's last part.
+     pub is_folder: bool,
+     /// The scan that first saw the app, newest highest, for
+     /// [`Sort::Installed`]. A folder's tile takes its newest app's.
+@@ -597,11 +600,13 @@ impl Home {
+         true
+     }
+ 
+-    /// Back to home, on the folder's tile.
++    /// Up one level, to the folder it sits in (or home), on the folder's tile.
+     pub fn leave_folder(&mut self, now: u64) -> bool {
+         let Some(name) = self.open.take() else {
+             return false;
+         };
++        let up = parent(&name);
++        self.open = (!up.is_empty()).then(|| up.to_string());
+         self.refilter();
+         if let Some(pos) = self
+             .shown
+@@ -806,11 +811,13 @@ impl Home {
+         let keep = self.selected().map(|e| (e.id.clone(), e.is_folder));
+         self.entries = with_folders(entries, self.art);
+         self.pins = pins.to_vec();
+-        // The folder is gone once its last app moved out.
+-        if let Some(name) = &self.open
++        // The folder is gone once its last app moved out: the nearest one
++        // around it that still has apps opens instead.
++        while let Some(name) = &self.open
+             && !self.entries.iter().any(|e| e.is_folder && e.id == *name)
+         {
+-            self.open = None;
++            let up = parent(name);
++            self.open = (!up.is_empty()).then(|| up.to_string());
+         }
+         self.refilter();
+         if let Some((id, folder)) = keep
+@@ -823,7 +830,7 @@ impl Home {
+         }
+     }
+ 
+-    /// The folders on home, by name, in letter order.
++    /// Every folder, by path (`radio/wifi`), in letter order.
+     pub fn folders(&self) -> Vec<String> {
+         let mut names: Vec<String> = self
+             .entries
+@@ -835,8 +842,8 @@ impl Home {
+         names
+     }
+ 
+-    /// Selects app `id` where it now sits: itself on this level, else its
+-    /// folder's tile on home. False when neither shows.
++    /// Selects app `id` where it now sits: itself on this level, else the
++    /// tile on this level of the folder it is in. False when neither shows.
+     pub fn select_app(&mut self, id: &str) -> bool {
+         let Some(folder) = self
+             .entries
+@@ -848,7 +855,7 @@ impl Home {
+         };
+         let pos = self.shown.iter().position(|&i| {
+             let e = &self.entries[i];
+-            (!e.is_folder && e.id == id) || (e.is_folder && e.id == folder)
++            (!e.is_folder && e.id == id) || (e.is_folder && under(&folder, &e.id))
+         });
+         match pos {
+             Some(p) => {
+@@ -1045,13 +1052,13 @@ impl Home {
+     }
+ 
+     /// One level's items: home's folders and apps in none, or a folder's
+-    /// apps. Pins lead, in pin order; the rest follow the sort, and keep the
++    /// subfolders and apps. Pins lead, in pin order; the rest follow the sort, and keep the
+     /// order they came in where it ties.
+     fn level(&self, folder: &str) -> Vec<usize> {
+         let mut items: Vec<usize> = (0..self.entries.len())
+             .filter(|&i| {
+                 let e = &self.entries[i];
+-                (e.is_folder && folder.is_empty()) || (!e.is_folder && e.folder == folder)
++                e.folder == folder
+             })
+             .collect();
+         match self.sort {
+@@ -1076,7 +1083,7 @@ impl Home {
+             .entries
+             .iter()
+             .enumerate()
+-            .filter(|(_, e)| !e.is_folder && self.open.as_ref().is_none_or(|f| e.folder == *f))
++            .filter(|(_, e)| !e.is_folder && self.open.as_ref().is_none_or(|f| under(&e.folder, f)))
+             .filter_map(|(i, e)| {
+                 let by_name = score(&e.name.to_lowercase(), &q);
+                 let by_id = score(&e.id.to_lowercase(), &q).map(|s| s + 1);
+@@ -1406,41 +1413,81 @@ pub fn pin_key(e: &Entry) -> String {
+     }
+ }
+ 
+-/// A folder's badge: its apps' counts added up.
++/// A folder's badge: its apps' counts added up, its subfolders' too.
+ fn folder_count(entries: &[Entry], name: &str) -> u32 {
+     entries
+         .iter()
+-        .filter(|e| !e.is_folder && e.folder == name)
++        .filter(|e| !e.is_folder && under(&e.folder, name))
+         .map(|e| e.count)
+         .sum()
+ }
+ 
++/// True when folder `folder` is `path` or sits somewhere inside it.
++pub fn under(folder: &str, path: &str) -> bool {
++    folder == path
++        || (!path.is_empty() && folder.starts_with(path) && folder[path.len()..].starts_with('/'))
++}
++
++/// The folder a folder path sits in: `radio` for `radio/wifi`. Empty: home.
++pub fn parent(path: &str) -> &str {
++    path.rsplit_once('/').map_or("", |(p, _)| p)
++}
++
++/// A folder path as written in the config, tidied: no blank parts, no
++/// spaces around the slashes. `radio/wifi` is the folder `wifi` in `radio`.
++pub fn tidy_path(path: &str) -> String {
++    path.split('/')
++        .map(str::trim)
++        .filter(|s| !s.is_empty())
++        .collect::<Vec<_>>()
++        .join("/")
++}
++
+ /// Home's apps with a tile for each folder, where the folder's first app
+-/// sits in the app order. Pins don't change that order.
+-fn with_folders(apps: Vec<Entry>, art: (i32, i32)) -> Vec<Entry> {
+-    let mut tiles: Vec<Entry> = Vec::new();
++/// sits in the app order. Pins don't change that order. A folder path
++/// (`radio/wifi`) makes a tile for each level: `radio` on home, `wifi` in
++/// `radio`. A tile's `id` is its path, its `name` the last part, and its
++/// `folder` the folder it sits in.
++fn with_folders(mut apps: Vec<Entry>, art: (i32, i32)) -> Vec<Entry> {
++    for a in apps.iter_mut() {
++        a.folder = tidy_path(&a.folder);
++    }
++    // (index of the app the tile goes before, tile), in first-app order.
++    let mut tiles: Vec<(usize, Entry)> = Vec::new();
+     for (i, e) in apps.iter().enumerate() {
+-        if e.folder.is_empty() || tiles.iter().any(|t| t.id == e.folder) {
+-            continue;
++        let mut path = String::new();
++        for part in e.folder.split('/').filter(|p| !p.is_empty()) {
++            if !path.is_empty() {
++                path.push('/');
++            }
++            path.push_str(part);
++            if tiles.iter().any(|(_, t)| t.id == path) {
++                continue;
++            }
++            let inside: Vec<&Entry> = apps[i..]
++                .iter()
++                .filter(|a| under(&a.folder, &path))
++                .collect();
++            tiles.push((
++                i,
++                Entry {
++                    id: path.clone(),
++                    name: part.to_string(),
++                    note: format!("{} apps", inside.len()),
++                    icon: folder_icon(&inside, art),
++                    count: folder_count(&apps, &path),
++                    folder: parent(&path).to_string(),
++                    is_folder: true,
++                    seen: inside.iter().map(|a| a.seen).max().unwrap_or(0),
++                },
++            ));
+         }
+-        let inside: Vec<&Entry> = apps[i..].iter().filter(|a| a.folder == e.folder).collect();
+-        tiles.push(Entry {
+-            id: e.folder.clone(),
+-            name: e.folder.clone(),
+-            note: format!("{} apps", inside.len()),
+-            icon: folder_icon(&inside, art),
+-            count: folder_count(&apps, &e.folder),
+-            folder: String::new(),
+-            is_folder: true,
+-            seen: inside.iter().map(|a| a.seen).max().unwrap_or(0),
+-        });
+     }
+-    // Tiles are in first-app order, so the next one waits for its first app.
+     let mut out = Vec::with_capacity(apps.len() + tiles.len());
+     let mut tiles = tiles.into_iter().peekable();
+-    for e in apps {
+-        if tiles.peek().is_some_and(|t| t.id == e.folder) {
+-            out.extend(tiles.next());
++    for (i, e) in apps.into_iter().enumerate() {
++        while tiles.peek().is_some_and(|(at, _)| *at == i) {
++            out.extend(tiles.next().map(|(_, t)| t));
+         }
+         out.push(e);
+     }
+@@ -1866,6 +1913,110 @@ mod tests {
+         assert!(h.selected().is_some_and(|e| h.pin(e) == Some(0)));
+     }
+ 
++    /// sdr in radio, wardrive and recon in radio/wifi, nfc in radio/nfc,
++    /// calc in tools, notes on home.
++    fn nested(pins: &[&str]) -> Home {
++        let apps = [
++            ("notes", ""),
++            ("wardrive", "radio/wifi"),
++            ("sdr", "radio"),
++            ("calc", "tools"),
++            ("nfc", " radio / nfc "),
++            ("recon", "radio/wifi"),
++        ];
++        let entries = apps
++            .iter()
++            .map(|(n, f)| Entry {
++                id: n.to_string(),
++                name: n.to_string(),
++                note: String::new(),
++                icon: Icon::Letter { tint: 0 },
++                count: 1,
++                folder: f.to_string(),
++                is_folder: false,
++                seen: 0,
++            })
++            .collect();
++        let pins: Vec<String> = pins.iter().map(|p| p.to_string()).collect();
++        Home::new(entries, &pins, Layout::Text, &Theme::default())
++    }
++
++    fn open_named(h: &mut Home, name: &str) {
++        let pos = names(h).iter().position(|n| *n == name).unwrap();
++        h.select(pos);
++        assert!(h.enter_folder(0), "{name} opens");
++    }
++
++    #[test]
++    fn a_folder_path_nests_and_back_goes_up_one_level() {
++        let mut h = nested(&[]);
++        assert_eq!(names(&h), ["notes", "radio", "tools"]);
++        open_named(&mut h, "radio");
++        assert_eq!(h.open_folder(), Some("radio"));
++        assert_eq!(
++            names(&h),
++            ["wifi", "sdr", "nfc"],
++            "subfolders and its own apps"
++        );
++        open_named(&mut h, "wifi");
++        assert_eq!(h.open_folder(), Some("radio/wifi"));
++        assert_eq!(names(&h), ["wardrive", "recon"]);
++        assert!(h.leave_folder(0));
++        assert_eq!(h.open_folder(), Some("radio"), "up one level, not home");
++        assert_eq!(h.selected().map(|e| e.id.as_str()), Some("radio/wifi"));
++        assert!(h.leave_folder(0));
++        assert_eq!(h.open_folder(), None);
++        assert_eq!(h.selected().map(|e| e.id.as_str()), Some("radio"));
++        assert_eq!(h.folders(), ["radio", "radio/nfc", "radio/wifi", "tools"]);
++    }
++
++    #[test]
++    fn a_parent_counts_and_searches_its_subfolders() {
++        let mut h = nested(&[]);
++        let radio = h
++            .entries
++            .iter()
++            .find(|e| e.is_folder && e.id == "radio")
++            .unwrap();
++        assert_eq!((radio.count, radio.note.as_str()), (4, "4 apps"));
++        h.start_search();
++        for c in "recon".chars() {
++            h.type_char(c);
++        }
++        assert_eq!(names(&h)[0], "recon", "home finds it two levels down");
++        h.cancel_search();
++        open_named(&mut h, "radio");
++        h.start_search();
++        for c in "wardrive".chars() {
++            h.type_char(c);
++        }
++        assert_eq!(
++            names(&h),
++            ["wardrive"],
++            "a folder's search covers its subfolders"
++        );
++        h.cancel_search();
++        assert!(h.select_app("recon"), "on radio's level: the wifi tile");
++        assert_eq!(h.selected().map(|e| e.id.as_str()), Some("radio/wifi"));
++    }
++
++    #[test]
++    fn a_subfolder_pin_leads_its_level_and_an_emptied_one_falls_back() {
++        let mut h = nested(&["folder:radio/nfc", "folder:tools"]);
++        assert_eq!(names(&h), ["tools", "notes", "radio"]);
++        open_named(&mut h, "radio");
++        assert_eq!(names(&h), ["nfc", "wifi", "sdr"]);
++        open_named(&mut h, "wifi");
++        // Both its apps move out: radio/wifi is gone, radio opens instead.
++        let mut all = nested(&[]).entries;
++        all.retain(|e| !e.is_folder);
++        for e in all.iter_mut().filter(|e| e.folder == "radio/wifi") {
++            e.folder = "tools".into();
++        }
++        h.replace_entries(all, &[]);
++        assert_eq!(h.open_folder(), Some("radio"));
++    }
++
+     #[test]
+     fn a_stale_pin_is_skipped_and_an_old_list_orders_as_before() {
+         let h = pinned(&["gone.desktop", "folder:Nothing", "notes"]);
+diff --git a/crates/gh0st-shell/src/run.rs b/crates/gh0st-shell/src/run.rs
+index 06aaeb1..2951213 100644
+--- a/crates/gh0st-shell/src/run.rs
++++ b/crates/gh0st-shell/src/run.rs
+@@ -5836,7 +5836,9 @@ impl Shell {
+         };
+         let card = match &t.app {
+             Some(file) => FolderCard::rename_app(file, &t.name),
+-            None => FolderCard::rename_folder(&t.name),
++            None => {
++                FolderCard::rename_folder(t.pin.strip_prefix("folder:").unwrap_or(&t.name), &t.name)
++            }
+         };
+         if let Some(m) = self.home_menu.as_mut() {
+             m.card = Some(card);
+@@ -5865,32 +5867,48 @@ impl Shell {
+         self.dirty = true;
+     }
+ 
+-    /// Renames folder `old` for every app in it, hidden ones too, and keeps
+-    /// its pin's place. Into a folder that exists: the two merge.
++    /// Renames folder `old` (a path) for every app in it and its subfolders,
++    /// hidden ones too, and keeps its pin's place. `new` is its new name in
++    /// the same place, or a whole path when it has a `/`. Into a folder that
++    /// exists: the two merge.
+     fn rename_folder(&mut self, old: &str, new: &str) {
+-        let new = new.trim();
+-        if new.is_empty() || new == old {
++        let new = if new.contains('/') {
++            home::tidy_path(new)
++        } else {
++            let leaf = new.trim();
++            match home::parent(old) {
++                _ if leaf.is_empty() => String::new(),
++                "" => leaf.to_string(),
++                up => format!("{up}/{leaf}"),
++            }
++        };
++        if new.is_empty() || new == old || home::under(&new, old) {
+             return;
+         }
+         let all = apps::scan_all(&self.dirs, &self.config, gh0st_core::desktop::is_executable);
+-        let files: Vec<String> = all
++        let moves: Vec<(String, String)> = all
+             .iter()
+-            .filter(|a| apps::folder(&self.config, &a.file) == old)
+-            .map(|a| a.file.clone())
++            .filter_map(|a| {
++                let f = home::tidy_path(&apps::folder(&self.config, &a.file));
++                home::under(&f, old).then(|| (a.file.clone(), format!("{new}{}", &f[old.len()..])))
++            })
+             .collect();
+         self.save_config(|c| {
+-            for f in &files {
+-                c.set_str(&apps::folder_key(f), new);
++            for (f, to) in &moves {
++                c.set_str(&apps::folder_key(f), to);
+             }
+         });
+-        let pins = apps::rename_folder_pin(&self.pins, old, new);
++        let pins = apps::rename_folder_pin(&self.pins, old, &new);
+         match apps::save_pins(&pins) {
+             Ok(()) => self.pins = pins,
+             Err(e) => self.toast(format!("Couldn't save the pins: {e}")),
+         }
+         self.rescan();
+         self.home.select_key(&format!("folder:{new}"));
+-        self.toast(format!("Renamed {new}"));
++        self.toast(format!(
++            "Renamed {}",
++            new.rsplit('/').next().unwrap_or(&new)
++        ));
+         self.dirty = true;
+     }
+ 
+@@ -6000,7 +6018,8 @@ impl Shell {
+     /// Settings > Apps > Folder does, and selects it where it went.
+     fn set_folder(&mut self, file: &str, name: &str) {
+         let key = apps::folder_key(file);
+-        let name = name.trim();
++        let name = home::tidy_path(name);
++        let name = name.as_str();
+         self.save_config(|c| {
+             if name.is_empty() {
+                 c.remove(&key);
+-- 
+2.56.1
+
