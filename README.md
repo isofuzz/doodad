@@ -1,38 +1,44 @@
 # doodad
 
-> **Alpha, v0.0.1.** Everything here is alpha: early, moving fast, and it will break. Some of it
-> is untested. Many drivers are marked "untested on hardware" because nobody here owns that
-> device yet, and some apps have only run against fake data. Expect rough edges and back up
-> your SD card.
->
-> **Written mostly by AI.** Most of this code and its docs were written by AI coding agents
-> (Claude) working under one maintainer's direction, then tested on a real CardputerZero where
-> hardware allowed. Read code before you trust it with anything that matters, and please report
-> what you find.
+doodad is what I run on my [M5Stack CardputerZero](https://docs.m5stack.com/en/CardputerZero), the little
+Linux computer with a keyboard, and it's mostly a counter-surveillance kit, so it looks for the things that
+look at you (Flock cameras, a Bluetooth tag that keeps showing up wherever you go, card skimmers, fake cell
+towers, a bug in a room) and tells you plainly whether it found one.
 
-A software suite for the [M5Stack CardputerZero](https://docs.m5stack.com/en/CardputerZero),
-the pocket Linux computer with a keyboard. doodad turns it into a quiet, private,
-counter-surveillance tool you can carry every day:
+It started as a few apps and turned into a whole setup, with a quieter home screen forked from REZOR's
+[Gh0st OS](https://github.com/therezor/CardPuterZeroOS), a firewall that only lets my own tailnet in, a lock
+with a passphrase after a restart and a PIN after that, and seventy-odd apps, which live in their own repo,
+[cp0-apps](https://github.com/isofuzz/cp0-apps). Underneath it's Debian 13 with Raspberry Pi's kernel and
+M5Stack's drivers.
 
-- **Hardened defaults.** A host firewall that only lets your tailnet in (nothing on café
-  Wi-Fi can reach the device), usbguard so a BadUSB stick can't type, no passwordless
-  sudo, and stability fixes that keep a 512 MB device from freezing. **doodad-lock**
-  (experimental) adds a passphrase at boot, a PIN after that, and per-folder encryption.
-- **A keyboard-first text home.** No icon grid: a plain mono 3x3 list of folders and
-  apps, digits to open things, `m` to move, `r` to rename, folders inside folders, a
-  quiet black-and-white look across every built-in app.
-- **The cp0-apps catalog.** Seventy-odd apps on a small SDK
-  ([cp0-apps](https://github.com/isofuzz/cp0-apps)): find ALPR cameras and hidden
-  cameras, notice a Bluetooth tracker following you, spot card skimmers, sweep a room for
-  RF bugs, watch for fake cell towers and rogue access points, audit what the device
-  itself leaks, plus SDR, LoRa, NFC, IR, sub-GHz and a 108-chapter handbook.
-- **Data off the card.** Apps export and sync instead of hoarding on the microSD.
+This is v0.0.1 and all of it is alpha, and some of it is untested (a lot of the drivers are for hardware I
+don't own yet, and some apps have only ever run on fake data), so expect it to break and back up your SD
+card first. Most of the code and docs were written by AI agents, mostly Claude, while I directed them and
+tested on my own Zero, so read the code before you trust it with anything important, and tell me what you
+find.
 
-Its home screen is a heavily restyled fork of [Gh0st OS](https://github.com/therezor/CardPuterZeroOS)
-by REZOR (MIT). Underneath it's Debian 13 with Raspberry Pi's kernel and M5Stack's drivers.
+Some of the apps are security testing tools. Only use them on networks and devices you own or have written
+permission to test.
 
-Some apps are security testing tools. Use them only on networks and devices you own or
-have written permission to test.
+<p>
+<img src="docs/screenshots/home.png" width="49%" alt="the home screen: folders in a plain black and white list">
+<img src="docs/screenshots/lock.png" width="49%" alt="the lock screen">
+<img src="docs/screenshots/findcam.png" width="49%" alt="findcam: an alert, with Flock cameras and cloud cameras listed">
+<img src="docs/screenshots/trackers.png" width="49%" alt="trackers: an AirTag that has been nearby for 39 minutes">
+</p>
+
+The home screen is text, black and white, nine to a page, where you press a digit to open something, `m`
+to move it and `r` to rename it, and folders can go inside folders. The same look carries into the built-in
+apps. The two app screens are fake data from the
+[headless mode](https://github.com/isofuzz/cp0-apps/blob/main/sdk/skill/SKILL.md) the apps have, and the
+shell's screens are its real views drawn on a laptop.
+
+The defaults are on the careful side, since it's a computer you carry around and plug things into. The
+firewall drops anything from café Wi-Fi, usbguard won't let a BadUSB stick type, sudo asks for a password,
+and there are stability fixes so 512 MB of RAM doesn't freeze. doodad-lock is the newest part and still
+experimental, it adds the passphrase and PIN and encrypts the folders you list, so a lost Zero doesn't give
+up your tokens. Apps also send what they collect off the card (to your own server, if you set one up)
+instead of piling it up on the microSD.
 
 ## What's in this repo
 
